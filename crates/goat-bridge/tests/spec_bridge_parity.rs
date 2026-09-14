@@ -82,8 +82,9 @@ fn assert_snapshot_invariants(s: &api::GoatGameState, ctx: &str) {
         s.rounds_per_season
     );
     // NB: career_goals / career_matches are banked only at season end
-    // (Intent::ApplySeasonEndLegacy) — mid-season they EXCLUDE the running
-    // season, so `career >= season` does not hold here. UI must show
+    // (Intent::ApplySeasonEndLegacy) or at retirement (Intent::Retire folds the
+    // running season before setting pc_retired) — mid-season they EXCLUDE the
+    // running season, so `career >= season` does not hold here. UI must show
     // career + season for live career totals.
 }
 
@@ -844,6 +845,44 @@ fn retire_sets_flag_via_bridge() {
     assert!(
         s.is_retired,
         "retire() must flip is_retired on the snapshot"
+    );
+}
+
+/// TASK-CORE-retire-banking: retiring mid-season must fold the running
+/// season's stats into the career totals (core `Intent::Retire` does the
+/// banking — no game logic outside core). The snapshot after `retire()` must
+/// show `career_*` INCLUDING the just-finished partial season, with the
+/// season counters zeroed so the "live totals = career_* + season_*" rule
+/// keeps working on the retirement page.
+#[test]
+fn retire_banks_running_season_via_bridge() {
+    let _g = serial();
+    let (snap, _) = script_rounds(SEED, 5);
+    assert!(
+        snap.season_matches > 0,
+        "scripted rounds should have produced appearances"
+    );
+    assert_eq!(
+        snap.career_matches, 0,
+        "mid-season career totals still exclude the running season"
+    );
+
+    let s = api::retire();
+    assert!(s.is_retired);
+    assert_eq!(
+        s.career_goals,
+        snap.career_goals + snap.season_goals,
+        "retire must bank the running season's goals into the career total"
+    );
+    assert_eq!(
+        s.career_matches,
+        snap.career_matches + snap.season_matches,
+        "retire must bank the running season's matches into the career total"
+    );
+    assert_eq!(
+        (s.season_goals, s.season_matches),
+        (0, 0),
+        "banked season counters are zeroed so career_* + season_* never double-counts"
     );
 }
 

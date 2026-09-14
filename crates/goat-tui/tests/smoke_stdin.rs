@@ -65,16 +65,17 @@ fn run_scripted_in(input: &str, cwd: Option<&Path>) -> Option<String> {
     }
 }
 
-/// Script prefix: new game, blank name (→ "Unnamed Legend"), ST, England,
-/// Premier League, Manchester City, seed 42, start.
-fn new_game_england_man_city() -> String {
-    "N\n\n1\n1\n1\n1\n42\nS\n".to_string()
+/// Script prefix: new game, blank name (→ "Unnamed Legend"), ST, seed 42,
+/// England, Premier League, first club, start. (Prompt order since the
+/// world-genesis scale-up: seed comes right after position, before nation.)
+fn new_game_england_premier_league() -> String {
+    "N\n\n1\n42\n1\n1\n1\nS\n".to_string()
 }
 
-/// Same, but Brazil / Série B / Chapecoense — the long-club-name case the
-/// task spec calls out explicitly (vs. Manchester City).
-fn new_game_brazil_chapecoense() -> String {
-    "N\n\n1\n2\n2\n2\n42\nS\n".to_string()
+/// Same, but Brazil / second division / second club — the long-club-name case
+/// the task spec calls out explicitly (vs. the short England club names).
+fn new_game_brazil_division_two() -> String {
+    "N\n\n1\n42\n2\n2\n2\nS\n".to_string()
 }
 
 /// True if every line in the `render_game_sheet` box (the persistent status
@@ -134,7 +135,7 @@ fn has_closed_box_line_containing(stdout: &str, needle: &str) -> bool {
 
 #[test]
 fn legacy_screen_notes_mid_season_batching() {
-    let script = format!("{}K\nG\nQ\nQ\n", new_game_england_man_city());
+    let script = format!("{}K\nG\nQ\nQ\n", new_game_england_premier_league());
     let stdout = run_scripted(&script).expect("process should exit cleanly");
     assert!(
         stdout.contains("update at season end"),
@@ -150,7 +151,14 @@ fn legacy_screen_notes_mid_season_batching() {
 
 #[test]
 fn double_w_in_same_round_shows_message_not_silent_noop() {
-    let script = format!("{}W\nW\nQ\nQ\n", new_game_england_man_city());
+    // The already-trained gate only bites in a competition week: in pre-season
+    // every W simply trains the next week. Tick through pre-season first, then
+    // W (trains the round-1 week) + W again (must message, not silently no-op).
+    let script = format!(
+        "{}{}W\nW\nQ\nQ\n",
+        new_game_england_premier_league(),
+        through_pre_season()
+    );
     let stdout = run_scripted(&script).expect("process should exit cleanly");
     assert!(
         stdout.contains("already trained this week"),
@@ -162,7 +170,13 @@ fn double_w_in_same_round_shows_message_not_silent_noop() {
 
 #[test]
 fn key_moments_lines_close_with_ellipsis_not_ragged_cutoff() {
-    let script = format!("{}K\nQ\nQ\n", new_game_england_man_city());
+    // Skip round 1 (the first competition match, after the 7-week pre-season)
+    // to get a rendered match-result box with a KEY MOMENTS section.
+    let script = format!(
+        "{}{}K\nQ\nQ\n",
+        new_game_england_premier_league(),
+        through_pre_season()
+    );
     let stdout = run_scripted(&script).expect("process should exit cleanly");
     let in_key_moments = stdout
         .lines()
@@ -193,8 +207,11 @@ fn key_moments_lines_close_with_ellipsis_not_ragged_cutoff() {
 #[test]
 fn game_sheet_and_player_sheet_boxes_close_for_short_and_long_club_names() {
     for (label, script_prefix) in [
-        ("England / Manchester City", new_game_england_man_city()),
-        ("Brazil / Chapecoense", new_game_brazil_chapecoense()),
+        (
+            "England / Premier League",
+            new_game_england_premier_league(),
+        ),
+        ("Brazil / Division Two", new_game_brazil_division_two()),
     ] {
         let script = format!("{script_prefix}V\nQ\nQ\n");
         let stdout = run_scripted(&script).expect("process should exit cleanly");
@@ -214,7 +231,7 @@ fn game_sheet_and_player_sheet_boxes_close_for_short_and_long_club_names() {
 
 #[test]
 fn main_loop_unrecognized_command_messages_and_continues() {
-    let script = format!("{}ZZZ\nQ\nQ\n", new_game_england_man_city());
+    let script = format!("{}ZZZ\nQ\nQ\n", new_game_england_premier_league());
     let stdout = run_scripted(&script).expect("process should exit cleanly");
     assert!(
         stdout.contains("Unrecognized command."),
@@ -231,7 +248,7 @@ fn confirm_screen_blank_enter_reprompts_instead_of_discarding_character() {
     // Blank Enter at the S/R/Q confirm screen, then a real S — the character
     // must survive (game must actually start) rather than being silently
     // dropped back to the title screen.
-    let script = "N\n\n1\n1\n1\n1\n42\n\nS\nQ\nQ\n".to_string();
+    let script = "N\n\n1\n42\n1\n1\n1\n\nS\nQ\nQ\n".to_string();
     let stdout = run_scripted(&script).expect("process should exit cleanly");
     assert!(
         stdout.contains("Please choose S, R, or Q."),
@@ -260,7 +277,7 @@ fn stdin_eof_mid_prompt_exits_instead_of_hanging() {
 
 #[test]
 fn player_sheet_explains_ovr_is_position_weighted() {
-    let script = format!("{}V\nQ\nQ\n", new_game_england_man_city());
+    let script = format!("{}V\nQ\nQ\n", new_game_england_premier_league());
     let stdout = run_scripted(&script).expect("process should exit cleanly");
     assert!(
         stdout.contains("OVR is position-weighted"),
@@ -272,7 +289,7 @@ fn player_sheet_explains_ovr_is_position_weighted() {
 
 #[test]
 fn status_header_shows_energy_percent_and_labeled_discipline_count() {
-    let script = format!("{}Q\nQ\n", new_game_england_man_city());
+    let script = format!("{}Q\nQ\n", new_game_england_premier_league());
     let stdout = run_scripted(&script).expect("process should exit cleanly");
     assert!(
         stdout.contains('%') && stdout.contains("Energy"),
@@ -475,7 +492,7 @@ fn save_to_empty_slot_succeeds_without_confirmation() {
     ));
     std::fs::create_dir_all(&dir).expect("scratch dir");
 
-    let script = format!("{}Z\n2\nQ\nQ\n", new_game_england_man_city());
+    let script = format!("{}Z\n2\nQ\nQ\n", new_game_england_premier_league());
     let stdout = run_scripted_in(&script, Some(&dir)).expect("process should exit cleanly");
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -503,7 +520,7 @@ fn save_overwrite_requires_explicit_confirmation() {
     // same now-occupied slot: decline with N (must cancel), then accept with Y.
     let script = format!(
         "{}Z\n4\nZ\n4\nN\nZ\n4\nY\nQ\nQ\n",
-        new_game_england_man_city()
+        new_game_england_premier_league()
     );
     let stdout = run_scripted_in(&script, Some(&dir)).expect("process should exit cleanly");
     let _ = std::fs::remove_dir_all(&dir);
@@ -532,12 +549,10 @@ fn save_overwrite_requires_explicit_confirmation() {
 // elapses them as rest weeks, so they need (and get) no keypress.
 
 /// Script prefix that actually reaches the in-game menu with the CURRENT world
-/// genesis: new game, blank name, ST, seed 42, first nation/division/club,
-/// start. (The older `new_game_*` helpers above predate the world-genesis
-/// scale-up's prompt order and no longer reach the menu — that pre-existing
-/// red baseline is not this task's scope.)
+/// genesis — the same script as `new_game_england_premier_league`, kept under
+/// this name at the auto-advance call sites for readability.
 fn new_game_reaching_menu() -> String {
-    "N\n\n1\n42\n1\n1\n1\nS\n".to_string()
+    new_game_england_premier_league()
 }
 
 /// Tick through the 7-week pre-season (Jul-1 anchor), declining every friendly
