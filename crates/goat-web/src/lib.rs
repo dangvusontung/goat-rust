@@ -79,17 +79,13 @@ fn live_league_clubs(world: &WorldGenesis, state: &WorldState, league_id: usize)
     effective_league_clubs(world, pc_nation, &state.pc_nation_membership, league_id)
 }
 
-/// Bundled beats.json compiled into the binary.
-const BUNDLED_BEATS_JSON: &str = include_str!("../../../beats.json");
-
 fn with_beat_lib<F, T>(f: F) -> T
 where
     F: FnOnce(&BeatLibrary) -> T,
 {
     let mut lock = BEAT_LIB.lock().expect("beat_lib lock poisoned");
     if lock.is_none() {
-        *lock =
-            Some(BeatLibrary::load(BUNDLED_BEATS_JSON).expect("bundled beats.json must be valid"));
+        *lock = Some(BeatLibrary::live(Default::default()));
     }
     f(lock.as_ref().unwrap())
 }
@@ -924,7 +920,11 @@ pub fn play_friendly_start() -> String {
         let mut rng = GoatRng::new(match_seed);
         let own_str = world.clubs[pc_club_id].strength;
         let setup = build_match_setup(s, own_str, opp.strength, &opp.name, match_seed);
-        let ms = with_beat_lib(|lib| start_match(lib, setup, &mut rng));
+        let ms = start_match(
+            &BeatLibrary::live(goat_match::sim::Temperament::from_seed(s.world_seed)),
+            setup,
+            &mut rng,
+        );
         Ok(ActiveMatchSession {
             state: ms,
             rng,
@@ -1243,7 +1243,11 @@ pub fn skip_match() -> String {
         )
     } else {
         let setup = build_match_setup(&state, own_str, opp.strength, &opp.name, match_seed);
-        let result = with_beat_lib(|lib| auto_play_match(lib, setup, &mut match_rng));
+        let result = auto_play_match(
+            &BeatLibrary::live(goat_match::sim::Temperament::from_seed(state.world_seed)),
+            setup,
+            &mut match_rng,
+        );
         let pc_goals = result
             .moments
             .iter()
@@ -1360,7 +1364,11 @@ pub fn play_match_start() -> String {
         let match_seed = world_seed ^ ((season as u64) << 32) ^ (round as u64) ^ 0xc0ffee;
         let mut rng = GoatRng::new(match_seed);
         let setup = build_match_setup(s, own_str, opp.strength, &opp.name, match_seed);
-        let ms = with_beat_lib(|lib| start_match(lib, setup, &mut rng));
+        let ms = start_match(
+            &BeatLibrary::live(goat_match::sim::Temperament::from_seed(s.world_seed)),
+            setup,
+            &mut rng,
+        );
         Ok(ActiveMatchSession {
             state: ms,
             rng,
@@ -1396,6 +1404,14 @@ pub fn play_match_choice(idx: usize) -> String {
         return err_json("no interactive match in progress — call play_match_start first");
     };
 
+    if session
+        .state
+        .current_beat()
+        .is_some_and(|b| idx >= b.choices.len())
+    {
+        *ACTIVE_MATCH.lock().unwrap() = Some(session);
+        return err_json("choice unavailable");
+    }
     session.state =
         with_beat_lib(|lib| advance_beat(session.state.clone(), idx, lib, &mut session.rng));
 

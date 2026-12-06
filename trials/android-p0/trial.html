@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="vi"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GOAT · P0</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:560px;background:#101d24;color:#eff7f6;font:16px/1.48 Roboto,sans-serif;padding:16px 18px 48px}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{border-bottom:1px solid #354952;padding-bottom:12px;margin-bottom:24px}strong{letter-spacing:2px;color:#bdf580}
+small,label,.dim{color:#b4cbd1}h1{font-size:28px;line-height:1.18;margin:10px 0 18px}h2{font-size:19px}
+button,select,input{font:inherit;border-radius:13px;border:1px solid #415a65;background:#203640;color:inherit;width:100%;padding:12px;min-height:48px}
+button{text-align:left;margin:5px 0;font-weight:600;touch-action:manipulation}button:active{background:#39616e}
+.primary,.on{background:#bdf580;color:#142522;border-color:#bdf580}
+header button{width:auto;margin:0;padding:6px 14px}label{display:block;margin:12px 0}label>*{display:block;margin-top:4px;color:white}
+article,.board{background:#182c35;border-radius:16px;padding:16px;margin:12px 0;white-space:pre-line}
+.board{background:linear-gradient(110deg,#18594c,#143c43);text-align:center}
+.board b{font-size:32px;letter-spacing:3px}.row button{text-align:center}
+.cue{border-left:3px solid #bdf580;padding-left:12px;font-weight:600}
+.event{padding:9px 0;border-bottom:1px solid #324650;font-size:15px}
+.kicker{color:#80dcca;letter-spacing:1px;font-weight:bold;font-size:13px}
+.hero{border:1px solid #488271;padding:22px;border-radius:20px;background:linear-gradient(115deg,#195a4b,#183941)}
+summary{padding:14px 0;color:#bdf580}
+</style>
+<header><strong>GOAT <small> / P0</small></strong><button id="back" hidden>‹ Quay lại</button></header>
+<main id="screen">Đang mở bản thử…</main>
+<script>
+const root=document.getElementById('screen'), back=document.getElementById('back');
+let engine, page, revision=0, session=0, timer, fast=false, auto=false, turns, historyLines, batch;
+let settings={seed:42,style:0,line:0,pressure:35,bench:0};
+function read(ptr){return JSON.parse(new TextDecoder().decode(new Uint8Array(engine.memory.buffer,ptr,engine.size())))}
+function reset(next){
+ clearTimeout(timer);revision++;page=next;root.innerHTML='';back.hidden=next==='home';window.scrollTo(0,0);
+}
+function add(tag,txt,cls='',parent=root){
+ const node=document.createElement(tag);node.className=cls;node.textContent=txt;parent.appendChild(node);return node;
+}
+function button(txt,fn,cls='',parent=root){
+ const rev=revision,b=add('button',txt,cls,parent);
+ b.onclick=()=>{if(rev===revision)fn()};return b;
+}
+function home(){
+ reset('home');
+ const hero=add('section','','hero');add('div','BECOME THE GOAT','kicker',hero);
+ add('h1','Bạn muốn thử gì?','',hero);add('span','Hai quyết định trong đời cầu thủ. Chơi ngoại tuyến, không lưu tiến độ.','',hero);
+ add('h2','Trên sân');add('p','Đọc đường chạy và chọn lúc chọc khe, đột phá hoặc bọc lót.','dim');
+ button('Đá 15 phút  →',setup,'primary');
+ add('h2','Bàn đàm phán');add('p','Giữ mức lương cao hay đổi một phần lương lấy cam kết về vai trò?','dim');
+ button('Xem hợp đồng  →',()=>contract(0));
+}
+function goBack(){
+ if(page==='home'||!page)return false;
+ if(page==='match')setup();else home();return true;
+}
+back.onclick=goBack;
+function setup(){
+ reset('setup');add('h1','Trước giờ bóng lăn');
+ function field(key,title,options){
+  const label=add('label',title),node=add(options?'select':'input','','',label);
+  if(options)options.forEach((v,i)=>add('option',v,'',node).value=i);
+  else{node.type='number';node.min=0;node.max=key==='seed'?4294967295:100;node.required=true;}
+  node.value=settings[key];return node;
+ }
+ const fields={style:field('style','Lối chơi',['Trực diện','Phối hợp ngắn']),
+ line:field('line','Hàng thủ đối phương',['Dâng cao','Lùi sâu']),
+ bench:field('bench','Vai trò',['Tiền đạo','Dự bị · chỉ theo dõi']),
+ pressure:field('pressure','Sức ép lên người chuyền (0–100)'),
+ seed:field('seed','Seed · giữ nguyên để thử lại')};
+ button('Bắt đầu trận  →',()=>{
+  for(const key of Object.keys(fields))if(!fields[key].reportValidity())return;
+  for(const key of Object.keys(fields))settings[key]=Number(fields[key].value);
+  begin();
+ },'primary');
+}
+function begin(){
+ const s=settings;engine.start(s.seed,s.style+2*s.line+4*s.bench,s.pressure,++session);
+ turns=0;auto=false;historyLines=[];batch=[];step(-1);
+}
+function step(choice){
+ if(choice!==-1){turns++;batch=[]}
+ const data=read(engine.step(choice));
+ for(const e of data.events){
+  const line=e[0]+'′  ·  '+e[1]+'  ('+e[2].join('–')+', sức '+e[3]+')';
+  historyLines.push(line);batch.push(line);
+ }
+ if(data.cue)historyLines.push(data.minute+'′  ·  '+data.cue);
+ render(data);
+}
+function render(d){
+ reset('match');
+ const score=add('section','','board');
+ add('div',d.done?'HẾT 15 PHÚT':'PHÚT '+d.minute+' / 15','kicker',score);
+ add('b',d.score.join(' – '),'',score);
+ add('div','Đội nhà · Đối thủ     |     Sức '+d.energy+'     |     '+turns+' lượt','',score);
+ if(!d.done){
+  const controls=add('div','','row');
+  button(fast?'Tua nhanh ✓':'Tua nhanh',()=>{fast=!fast;render(d)},fast?'on':'',controls);
+  button(auto?'Tự đá ✓':'Tự đá',()=>{auto=!auto;render(d)},auto?'on':'',controls);
+ }
+ if(batch.length)add('p',batch[batch.length-1],'dim');
+ if(d.cue){
+  add('p',d.cue,'cue');
+  if(!auto)d.options.forEach((label,i)=>button(label,()=>step(i)));
+ }
+ if(d.done){
+  if(!turns)add('p','Không có lượt can thiệp trong đoạn này.');
+  button('Chơi lại cùng seed',begin,'primary');button('Đổi thế trận',setup);
+  add('p','Bạn nhớ dấu hiệu nào? Thử đổi một lựa chọn và so diễn biến tiếp theo.','dim');
+ }
+ if(batch.length>1){
+  add('h2','Diễn biến vừa qua');
+  batch.slice(0,-1).reverse().forEach(s=>add('div',s,'event'));
+ }
+ const details=add('details','');add('summary','Nhật ký từ đầu trận','',details);
+ historyLines.forEach(s=>add('div',s,'event',details));
+ if(!d.done&&(!d.cue||auto)){
+  const rev=revision;
+  timer=setTimeout(()=>{if(rev===revision)step(d.cue?-2:-1)},fast?110:850);
+ }
+}
+function contract(branch){
+ reset('contract');const d=read(engine.promise(branch));
+ add('div','HỢP ĐỒNG MẪU','kicker');
+ add('h1',d.stage==='offer'?'Chọn điều khoản':d.stage==='breach'?'CLB thất hứa':'Kết quả');
+ if(d.stage==='offer'){
+  add('article',d.lines[0]);button('1 · Ký gói linh hoạt',()=>contract(1));
+  button('2 · Ký gói cam kết',()=>contract(2));button('Hủy',home);
+ }else{
+  add('article',d.lines.pop());
+  if(d.stage==='breach'){
+   button('Yêu cầu ra đi miễn phạt',()=>contract(3));
+   if(d.extend)button('Cho HLV thêm 2 trận',()=>contract(4));
+  }else button('Thử điều khoản khác',()=>contract(0),'primary');
+  d.lines.forEach(s=>add('div',s,'event'));
+ }
+}
+(async()=>{
+ try{
+  const bytes=Uint8Array.from(atob('__WASM__'),c=>c.charCodeAt(0));
+  engine=(await WebAssembly.instantiate(bytes,{})).instance.exports;home();
+ }catch(e){root.textContent='Không mở được bản thử. Hãy cập nhật Android System WebView. '+e;}
+})();
+</script></html>

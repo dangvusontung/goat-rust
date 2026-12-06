@@ -958,3 +958,31 @@ fn new_game_with_role_choice_matches_direct() {
     assert_eq!(roles[12].name, "Complete Forward");
     assert_eq!(roles[12].family, 2);
 }
+
+#[test]
+fn club_picker_matches_played_world_after_changing_seed() {
+    let _guard = serial();
+    for seed in [277_005_170, SEED, 277_005_170] {
+        let clubs = api::list_clubs(seed);
+        let world = WorldGenesis::generate(seed);
+        assert_eq!(clubs.len(), world.clubs.len());
+        for club in &clubs {
+            let id = club.club_id as usize;
+            assert_eq!(club.name, world.clubs[id].name);
+            assert_eq!(club.strength, world.clubs[id].strength);
+            assert_eq!(club.div_idx as usize, world.club_league(id));
+            assert_eq!(club.div_name, world.leagues[club.div_idx as usize].name);
+        }
+        let picked = &clubs[clubs.len() / 2];
+        let state = api::new_game(
+            NAME.into(),
+            POS_FWD,
+            picked.club_id,
+            seed,
+            LIFESTYLE_PRO,
+            None,
+        );
+        assert_eq!(state.club_name, picked.name);
+        assert_eq!(state.div_name, picked.div_name);
+    }
+}

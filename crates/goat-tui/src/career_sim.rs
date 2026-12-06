@@ -23,7 +23,6 @@ use goat_match::{
 use goat_rng::{GoatRng, RngSource};
 use goat_traits::PlayerTraits;
 
-const BEATS_JSON: &str = include_str!("../../../beats.json");
 use goat_world::{
     fixture_for_round, rest_weeks_after_round, round_fixtures, sim_team_match,
     week_ends_after_round, world::WorldGenesis, Table, BASE_CAREER_YEAR, ROUNDS_PER_SEASON,
@@ -289,7 +288,7 @@ fn main() {
         let opp_str: u8 = args.get(p + 2).and_then(|s| s.parse().ok()).unwrap_or(78);
         use goat_match::beats::ScoreEvent;
 
-        let lib = BeatLibrary::load(BEATS_JSON).expect("beats.json must parse");
+        let lib = BeatLibrary::live(goat_match::sim::Temperament::from_seed(seed));
         let choices = CreationChoices {
             name: "Striker".into(),
             primary_position: PrimaryPosition::ST,
@@ -379,7 +378,7 @@ fn main() {
         let seed: u64 = args.get(p + 1).and_then(|s| s.parse().ok()).unwrap_or(7);
         use goat_match::beats::ScoreEvent;
 
-        let lib = BeatLibrary::load(BEATS_JSON).expect("beats.json must parse");
+        let lib = BeatLibrary::live(goat_match::sim::Temperament::from_seed(seed));
         let world = WorldGenesis::generate(seed);
         // Second tier of the first generated nation — analogous to the old hardcoded
         // England Championship slot (DIV_ENG_SEC).
@@ -658,7 +657,7 @@ fn main() {
             .unwrap_or(100);
         let seed: u64 = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(7);
 
-        let lib = BeatLibrary::load(BEATS_JSON).expect("beats.json must parse");
+        let lib = BeatLibrary::live(goat_match::sim::Temperament::from_seed(seed));
         let choices = CreationChoices {
             name: "Striker".into(),
             primary_position: PrimaryPosition::ST,

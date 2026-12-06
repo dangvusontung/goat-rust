@@ -77,27 +77,33 @@ use national_dispatch::{QualifyingCampaign, TournamentKind, TournamentPhase, Tou
 
 const SAVE_DIR: &str = "saves";
 const NUM_SLOTS: u8 = 9;
-const BEATS_JSON: &str = include_str!("../../../beats.json");
+
+mod career_trial;
+mod match_trial;
 
 fn main() {
+    // RAM-only trials must exit before opening the career save directory.
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--match-trial") => {
+            if let Err(error) = match_trial::run(args) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        Some("--promise-trial") => {
+            career_trial::run();
+            return;
+        }
+        _ => {}
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut lines = stdin.lock().lines();
 
     std::fs::create_dir_all(SAVE_DIR).ok();
-
-    // Try to load beats.json from disk (allows updates without recompile);
-    // fall back to the compiled-in copy.
-    let beats_json =
-        std::fs::read_to_string("beats.json").unwrap_or_else(|_| BEATS_JSON.to_string());
-    let beat_lib = match BeatLibrary::load(&beats_json) {
-        Ok(lib) => lib,
-        Err(e) => {
-            eprintln!("Failed to load beat library: {e}");
-            std::process::exit(1);
-        }
-    };
 
     writeln!(out, "\n╔══════════════════════════════════════════════╗").unwrap();
     writeln!(out, "║         BECOME THE GOAT — v0.3 (TUI)        ║").unwrap();
@@ -111,7 +117,7 @@ fn main() {
         match lines.next() {
             Some(Ok(l)) => match l.trim().to_ascii_uppercase().as_str() {
                 "Q" | "QUIT" => break,
-                "N" | "NEW" => run_new_game(&mut lines, &mut out, &beat_lib),
+                "N" | "NEW" => run_new_game(&mut lines, &mut out),
                 "L" | "LOAD" => {
                     let slots = list_slots(SAVE_DIR, NUM_SLOTS);
                     render_slot_picker(&mut out, &slots);
@@ -151,7 +157,6 @@ fn main() {
                                             &mut lines,
                                             &mut out,
                                             state,
-                                            &beat_lib,
                                             PlayerTraits::default(),
                                             world,
                                         );
@@ -173,11 +178,7 @@ fn main() {
 
 // ── New game flow ─────────────────────────────────────────────────────────────
 
-fn run_new_game(
-    lines: &mut impl Iterator<Item = io::Result<String>>,
-    out: &mut impl Write,
-    beat_lib: &BeatLibrary,
-) {
+fn run_new_game(lines: &mut impl Iterator<Item = io::Result<String>>, out: &mut impl Write) {
     writeln!(out, "\n--- CREATE YOUR PLAYER ---").unwrap();
     let name = {
         let s = prompt_or_exit(lines, out, "Player name");
@@ -367,7 +368,7 @@ fn run_new_game(
                     // (renderer layer) exactly once at new-game — never inside the
                     // core (§9 determinism). Persisted in the save (v19+).
                     state.career_base_year = current_year();
-                    run_game_loop(lines, out, state, beat_lib, pc_traits, world);
+                    run_game_loop(lines, out, state, pc_traits, world);
                     return;
                 }
                 "R" | "REROLL" | "RE-ROLL" => {
@@ -487,6 +488,9 @@ fn run_friendly(
                 ms.current_beat().map(|b| b.choices.len()).unwrap_or(1),
             );
             ms = advance_beat(ms, choice_idx, beat_lib, &mut match_rng);
+            if let Some(moment) = ms.moments.last() {
+                writeln!(out, " {}′ {}", moment.minute, moment.outcome_text).unwrap();
+            }
         }
         ms.final_result.unwrap_or_else(|| {
             auto_play_match(beat_lib, make_setup(&view), &mut GoatRng::new(match_seed))
@@ -580,10 +584,10 @@ fn run_game_loop(
     lines: &mut impl Iterator<Item = io::Result<String>>,
     out: &mut impl Write,
     mut state: WorldState,
-    beat_lib: &BeatLibrary,
     pc_traits: PlayerTraits,
     mut world: WorldGenesis,
 ) {
+    let beat_lib = &BeatLibrary::live(goat_match::sim::Temperament::from_seed(state.world_seed));
     // Season number for which the season-end pipeline (wage collection, awards,
     // legacy accrual, peer batch-tick, transfer window, contract renewal, retirement
     // suggestion) has already run. The end-of-season gate below re-enters every loop
@@ -714,7 +718,21 @@ fn run_game_loop(
             .unwrap();
             write!(out, "  > ").unwrap();
             out.flush().unwrap();
-            match lines.next() {
+            let command = loop {
+                match lines.next() {
+                    Some(Ok(l))
+                        if !matches!(
+                            l.trim().to_ascii_uppercase().as_str(),
+                            "Y" | "G" | "Z" | "Q"
+                        ) =>
+                    {
+                        write!(out, "  Choose Y, G, Z or Q > ").unwrap();
+                        out.flush().unwrap();
+                    }
+                    input => break input,
+                }
+            };
+            match command {
                 Some(Ok(l)) => match l.trim().to_ascii_uppercase().as_str() {
                     "Y" => {
                         pc_cup_alive = true; // fresh domestic-cup run each season
@@ -1326,6 +1344,9 @@ fn run_next_round(
                             ms.current_beat().map(|b| b.choices.len()).unwrap_or(1),
                         );
                         ms = advance_beat(ms, choice_idx, beat_lib, &mut match_rng);
+                        if let Some(moment) = ms.moments.last() {
+                            writeln!(out, " {}′ {}", moment.minute, moment.outcome_text).unwrap();
+                        }
                     }
                     ms.final_result.unwrap_or_else(|| {
                         auto_play_match(beat_lib, make_setup(&view), &mut GoatRng::new(match_seed))

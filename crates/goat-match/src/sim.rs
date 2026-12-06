@@ -18,6 +18,10 @@ use crate::contest::{auto_pick_generated_choice, resolve_contest};
 use crate::discipline::{foul_risk_for, red_mist_roll, resolve_card, RefPersonality};
 use crate::headspace::Headspace;
 
+#[path = "live.rs"]
+mod live;
+pub use live::Temperament;
+
 // ── Tuning ────────────────────────────────────────────────────────────────────
 
 const BASE_STAMINA_COST: u8 = 3;
@@ -44,12 +48,27 @@ pub const DECISIVE_MINUTE_CUTOFF: u32 = 80;
 /// into every `start_match` call. The library is read-only after construction.
 #[derive(Debug, Clone)]
 pub struct BeatLibrary {
+    temperament: Option<Temperament>,
     raw: RawBeatLibrary,
 }
 
 impl BeatLibrary {
+    /// Minute simulation. No authored situations or choices are loaded.
+    pub fn live(temperament: Temperament) -> Self {
+        Self {
+            temperament: Some(temperament),
+            raw: RawBeatLibrary {
+                situations: vec![],
+                choices: vec![],
+                outcomes: vec![],
+            },
+        }
+    }
+
+    /// Legacy scripted simulation for frozen replays and content tools.
     pub fn load(json: &str) -> Result<Self, serde_json::Error> {
         Ok(Self {
+            temperament: None,
             raw: RawBeatLibrary::from_json(json)?,
         })
     }
@@ -481,7 +500,8 @@ pub fn is_clutch(m: &MomentSummary) -> bool {
 pub struct ActiveMatchState {
     pub setup: MatchSetup,
     pub beat_idx: usize,
-    /// Pre-generated beats for this match.
+    live: Option<live::Pitch>,
+    /// Live: history plus the pending decision. Legacy: scripted sequence.
     pub beats: Vec<GeneratedBeat>,
     pub player_output: i32,
     pub headspace: Headspace,
@@ -497,6 +517,11 @@ pub struct ActiveMatchState {
 }
 
 impl ActiveMatchState {
+    /// Zone of the live situation, from our box (0) to their box (4).
+    pub fn pitch_zone(&self) -> Option<u8> {
+        self.live.as_ref().map(|p| p.zone as u8)
+    }
+
     pub fn current_beat(&self) -> Option<&GeneratedBeat> {
         if self.is_complete {
             return None;
@@ -505,6 +530,9 @@ impl ActiveMatchState {
     }
 
     pub fn current_minute(&self) -> u32 {
+        if let Some(p) = &self.live {
+            return p.minute;
+        }
         if BEATS_PER_MATCH == 0 {
             return 90;
         }
@@ -521,8 +549,14 @@ pub fn start_match(
     rng: &mut impl RngSource,
 ) -> ActiveMatchState {
     let headspace = Headspace::from_form(setup.form);
-    let beats = lib.generate_match(rng, setup.player_role, &setup.player_traits);
-    ActiveMatchState {
+    let live = lib.temperament.map(live::Pitch::new);
+    let beats = if live.is_some() {
+        vec![]
+    } else {
+        lib.generate_match(rng, setup.player_role, &setup.player_traits)
+    };
+    let mut ms = ActiveMatchState {
+        live,
         headspace,
         setup,
         beat_idx: 0,
@@ -537,7 +571,11 @@ pub fn start_match(
         red_card: false,
         is_complete: false,
         final_result: None,
+    };
+    if ms.live.is_some() {
+        live::resume(&mut ms, rng);
     }
+    ms
 }
 
 /// Advance one beat with the given choice index.
@@ -555,6 +593,9 @@ pub fn advance_beat(
         }
     };
 
+    if ms.live.is_some() && choice_idx >= beat.choices.len() {
+        return ms;
+    }
     let choice_idx = choice_idx.min(beat.choices.len().saturating_sub(1));
     let choice = &beat.choices[choice_idx];
 
@@ -566,14 +607,16 @@ pub fn advance_beat(
         ms.setup.player_attrs[AttrId::Composure as usize],
     );
 
-    let success = resolve_contest(
-        ms.setup.player_attrs[choice.primary as usize],
-        choice.difficulty,
-        &ms.headspace,
-        ms.stamina,
-        desp_mod,
-        rng,
-    );
+    let action = ms.live.as_ref().map(|p| p.actions[choice_idx]);
+    let success = action.is_some_and(live::Action::certain)
+        || resolve_contest(
+            ms.setup.player_attrs[choice.primary as usize],
+            choice.difficulty,
+            &ms.headspace,
+            ms.stamina,
+            desp_mod,
+            rng,
+        );
 
     let outcome = if success {
         &choice.success
@@ -602,7 +645,9 @@ pub fn advance_beat(
         }
     }
 
-    award_familiarity_xp(&mut ms, choice.primary);
+    if !action.is_some_and(live::Action::social) {
+        award_familiarity_xp(&mut ms, choice.primary);
+    }
 
     ms.moments.push(MomentSummary {
         beat_id: beat.situation_id.clone(),
@@ -618,12 +663,17 @@ pub fn advance_beat(
         failure_event: choice.failure.score_event,
     });
 
-    ms.headspace
-        .tick(ms.setup.player_attrs[AttrId::Composure as usize]);
+    if action.is_none() {
+        ms.headspace
+            .tick(ms.setup.player_attrs[AttrId::Composure as usize]);
+    }
 
     // ── Discipline ────────────────────────────────────────────────────────────
     if !ms.red_card {
-        if let Some(risk) = foul_risk_for_situation(&beat.situation_id, choice_idx) {
+        if let Some(risk) = action.map_or_else(
+            || foul_risk_for_situation(&beat.situation_id, choice_idx),
+            |a| a.risk(success),
+        ) {
             if let Some(card) = resolve_card(
                 &risk,
                 ms.setup.player_aggression,
@@ -637,11 +687,21 @@ pub fn advance_beat(
                     DisciplineEvent::YellowCard => ms.yellow_cards += 1,
                     DisciplineEvent::RedCard => {
                         ms.red_card = true;
-                        finish_match(&mut ms, rng);
+                        if action.is_some() {
+                            live::resume(&mut ms, rng);
+                        } else {
+                            finish_match(&mut ms, rng);
+                        }
                         return ms;
                     }
                 }
             }
+        }
+
+        if let Some(a) = action {
+            ms.beat_idx += 1;
+            live::react(&mut ms, a, success, rng);
+            return ms;
         }
 
         if let Some(card) = red_mist_roll(
@@ -691,7 +751,12 @@ pub fn auto_play_match(
     while !ms.is_complete {
         let choice_idx = ms
             .current_beat()
-            .map(|b| auto_pick_generated_choice(&b.choices, &ms.setup.player_attrs))
+            .map(|b| {
+                ms.live.as_ref().map_or_else(
+                    || auto_pick_generated_choice(&b.choices, &ms.setup.player_attrs),
+                    |p| p.pick(&ms, b),
+                )
+            })
             .unwrap_or(0);
         ms = advance_beat(ms, choice_idx, lib, rng);
     }

@@ -21,8 +21,9 @@ Future<bool> hasActiveGame() => RustLib.instance.api.crateApiHasActiveGame();
 Future<bool> loadBeatLibrary({required String json}) =>
     RustLib.instance.api.crateApiLoadBeatLibrary(json: json);
 
-/// List all clubs across all divisions for the new-game picker.
-Future<List<ClubDto>> listClubs() => RustLib.instance.api.crateApiListClubs();
+/// List clubs for the same world seed that will be passed to `new_game`.
+Future<List<ClubDto>> listClubs({required BigInt seed}) =>
+    RustLib.instance.api.crateApiListClubs(seed: seed);
 
 /// Start a new game. Returns the initial game state snapshot.
 ///
@@ -221,7 +222,33 @@ Future<ActiveBeatDto?> startInteractiveMatch() =>
 Future<BeatOutcomeDto?> makeBeatChoice({required int choiceIdx}) =>
     RustLib.instance.api.crateApiMakeBeatChoice(choiceIdx: choiceIdx);
 
+/// Replay at most 60 ticks and their decisions. Keeping the short command list
+/// in the route avoids global session state and stale cross-route commands.
+TrialView trialMatch(
+        {required int seed,
+        required bool short,
+        required bool deep,
+        required bool bench,
+        required int pressure,
+        required List<int> commands}) =>
+    RustLib.instance.api.crateApiTrialMatch(
+        seed: seed,
+        short: short,
+        deep: deep,
+        bench: bench,
+        pressure: pressure,
+        commands: commands);
+
+TrialView trialContract({required int branch}) =>
+    RustLib.instance.api.crateApiTrialContract(branch: branch);
+
+/// Independent native pitch session. Requests use tick and session guards.
+Future<String> pitchRequest({required String command}) =>
+    RustLib.instance.api.crateApiPitchRequest(command: command);
+
 class ActiveBeatDto {
+  final int? pitchZone;
+  final String situation;
   final int beatId;
   final String setup;
   final List<BeatChoiceDto> choices;
@@ -235,6 +262,8 @@ class ActiveBeatDto {
   final String oppName;
 
   const ActiveBeatDto({
+    this.pitchZone,
+    required this.situation,
     required this.beatId,
     required this.setup,
     required this.choices,
@@ -250,6 +279,8 @@ class ActiveBeatDto {
 
   @override
   int get hashCode =>
+      pitchZone.hashCode ^
+      situation.hashCode ^
       beatId.hashCode ^
       setup.hashCode ^
       choices.hashCode ^
@@ -267,6 +298,8 @@ class ActiveBeatDto {
       identical(this, other) ||
       other is ActiveBeatDto &&
           runtimeType == other.runtimeType &&
+          pitchZone == other.pitchZone &&
+          situation == other.situation &&
           beatId == other.beatId &&
           setup == other.setup &&
           choices == other.choices &&
@@ -1258,6 +1291,42 @@ class TransferOfferDto {
           wage == other.wage &&
           length == other.length &&
           strength == other.strength;
+}
+
+/// Transient P0 view. No access to the active career or save slot.
+class TrialView {
+  final String title;
+  final String cue;
+  final List<String> choices;
+  final List<String> history;
+  final bool done;
+
+  const TrialView({
+    required this.title,
+    required this.cue,
+    required this.choices,
+    required this.history,
+    required this.done,
+  });
+
+  @override
+  int get hashCode =>
+      title.hashCode ^
+      cue.hashCode ^
+      choices.hashCode ^
+      history.hashCode ^
+      done.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TrialView &&
+          runtimeType == other.runtimeType &&
+          title == other.title &&
+          cue == other.cue &&
+          choices == other.choices &&
+          history == other.history &&
+          done == other.done;
 }
 
 class WeekFixtureDto {

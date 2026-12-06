@@ -34,6 +34,12 @@ Restating §6.1 precisely, because the distinction is load-bearing:
 
 ---
 
+### Multi-position match assignments
+
+**Target behavior · pending implementation.** Both interactive and automated matches use the coach's assigned position, side and tactical role for that fixture. The assignment shapes the player's starting area, situation weights and contribution to team attack and defence. Credit experience to the role actually played. A temporary assignment preserves the primary position. See [Design Bible §5.2](DESIGN_BIBLE.md#playing-multiple-positions).
+
+**Acceptance check.** Field the same player at ST → LM → LB → ST in consecutive fixtures. Check both match modes, including a non-default role. Verify the left side at LM and LB, the role receiving experience after each appearance, and preservation of the primary position and accumulated familiarity across save/load.
+
 ### A.3 Beats are classified by situation, not by position
 
 There is no "striker beat" or "defender beat." Beats are organized by **phase of play + tags + context** (§6.1). A striker meets many shooting beats not because those beats are labelled for strikers, but because a striker spends more time in final-third situations.
@@ -225,3 +231,30 @@ Nothing the appendix designs forces the architecture to break its locked princip
 ---
 
 *End of Appendix A. Numbers, the selector function, set-piece and discipline beat libraries, and the goalkeeper career (§11) follow separately.*
+## Vision and passing — live engine check, 2026-12-06
+
+**Design gap confirmed for the square pass.** The line-breaking pass described above has no dedicated on-ball action in the current live engine. The closest available test is Square in the opposing box. The engine rolls for a teammate arriving and immediately reveals both the cue and the option. Vision then resolves Square. ShortPassing resolves Pass (recycle possession).
+
+Reproduce with `cargo test -p goat-match --lib vision_passing_probe -- --nocapture` using [the probe](../crates/goat-match/src/live.rs) in the working tree based on 5fec7b0. Seeds 0–999, Trequartista, teams of strength 50, other attributes 55. After identical match initialization per seed, force possession in zone 4 and vary one attribute before generating the offer. Replay each available pass independently from identical state and RNG. Count the immediate success flag.
+
+| Vision | ShortPassing | Square offered | Square successful when offered | Recycle successful |
+|---:|---:|---:|---:|---:|
+| 30 | 30 | 488/1000 | 129/488 | 469/1000 |
+| 90 | 30 | 488/1000 | 284/488 | 469/1000 |
+| 30 | 90 | 488/1000 | 129/488 | 762/1000 |
+
+Cue and action list matched on every paired seed. The recycle control confirms that changing ShortPassing affected execution where the engine uses it. Square success includes the teammate scoring. This probe cannot measure pass accuracy or recognition timing separately. It covers one forced situation in Rust, without APK or season-level validation.
+
+**Proposed acceptance test for a through ball.** Fix the runner, defenders and time window. Higher Vision should reveal a difficult open lane earlier, while a closed lane stays unavailable. At the same release time and Vision, higher passing skill should improve delivery across paired seeds without changing when the option appears. Record recognition, delivery and finishing separately. Update the characterization test when these rules land.
+
+## Tactical responsibility and partnerships
+
+[Approved directions](DESIGN_BIBLE.md#player-initiative-from-season-one) · pending implementation. Proposed checks for interactive and automated matches, holding position, role and attributes fixed.
+
+1. Compare the same counterattack with and without permission to initiate it. Check who runs early, who covers and which passing options change. Repeat after the player hands the duty back.
+2. Compare the same pair before and after joint practice. Check whether timing creates a playable opportunity. Substitute one partner and verify that the replacement does not inherit the pair's practiced coordination.
+
+### Sân 2D thử nghiệm
+Module goat_match::pitch2d chạy trận 90 phút và pha luyện qua WebAssembly. API và cách build tại [bản thử 2D](../spikes/005-match-2d/README.md). Module độc lập với luồng sự nghiệp và không thay đổi save.
+
+Sân 2D có năm loại bóng chết, tự thực hiện sau 8 giây trận. Xem chi tiết trong README bản thử.

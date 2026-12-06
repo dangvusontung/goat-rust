@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>goat-rust spike 004 — grid possession-chain match demo</title>
+<style>
+  body { background:#111; color:#eee; font-family: system-ui, sans-serif; margin:0; padding:16px; }
+  h1 { font-size: 16px; color:#9ad; margin:0 0 4px; }
+  p.sub { color:#888; font-size:12px; margin:0 0 16px; }
+  .layout { display:flex; gap:16px; align-items:flex-start; flex-wrap:wrap; }
+  #pitch { background:#1c6b34; border:3px solid #eee; border-radius:6px; }
+  .panel { background:#1a1a1a; border:1px solid #333; border-radius:6px; padding:10px 14px; min-width:260px; }
+  #score { font-size:22px; font-weight:bold; text-align:center; margin-bottom:6px; }
+  #stats { font-size:13px; color:#aac; margin-bottom:10px; }
+  #log { height:480px; overflow-y:auto; font-size:12.5px; line-height:1.5; }
+  #log div { padding:2px 0; border-bottom:1px solid #222; }
+  #log div.you { color:#ffd54a; font-weight:bold; }
+  #log div.goal { color:#5cff5c; font-weight:bold; }
+  button { background:#2a5; color:#fff; border:none; padding:8px 14px; border-radius:4px; cursor:pointer; font-size:13px; }
+  button:disabled { background:#444; cursor:default; }
+  .controls { margin-bottom:10px; display:flex; gap:8px; align-items:center; }
+  #speed { width:100px; }
+</style>
+</head>
+<body>
+  <h1>Spike 004 — grid possession-chain match sim (throwaway, not production)</h1>
+  <p class="sub">Validates the "feel" of stat-driven possession + moving dots before committing to a real Rust rebuild. 🧑 YOU = your character (ST, gold ring).</p>
+  <div class="controls">
+    <button id="startBtn">▶ Kick off</button>
+    <button id="replayBtn" disabled>🔁 Replay (same seed)</button>
+    <button id="newBtn">🎲 New match</button>
+    <label style="font-size:12px;color:#999;">speed <input id="speed" type="range" min="150" max="1200" value="600"></label>
+    <label style="font-size:12px;color:#999;"><input id="focusToggle" type="checkbox" checked> 🔍 Focus camera (follow ball)</label>
+    <span id="seedLabel" style="font-size:12px;color:#999;"></span>
+  </div>
+  <div class="layout">
+    <canvas id="pitch" width="900" height="540"></canvas>
+    <div class="panel">
+      <div id="score">0 - 0</div>
+      <div id="stats"></div>
+      <div id="log"></div>
+    </div>
+  </div>
+
+<script src="sim.js"></script>
+<script>
+(function () {
+  const canvas = document.getElementById('pitch');
+  const ctx = canvas.getContext('2d');
+  const cellW = canvas.width / MatchSim.GRID_W;
+  const cellH = canvas.height / MatchSim.GRID_H;
+
+  const logEl = document.getElementById('log');
+  const scoreEl = document.getElementById('score');
+  const statsEl = document.getElementById('stats');
+  const startBtn = document.getElementById('startBtn');
+  const replayBtn = document.getElementById('replayBtn');
+  const newBtn = document.getElementById('newBtn');
+  let lastLogLen = 0;
+
+  let seed = Math.floor(Math.random() * 1e9);
+  let state, vis, visBall;
+
+  function newMatch(useSeed) {
+    seed = useSeed;
+    document.getElementById('seedLabel').textContent = 'seed ' + seed;
+    state = MatchSim.initMatch(seed, { nameA: 'Sông Lam FC', nameB: 'Thép Xanh United' });
+    // Visual (pixel) positions, lerped toward each player's grid target every frame.
+    vis = state.teams.flatMap(t => t.players).map(p => ({
+      p, px: p.gx * cellW + cellW / 2, py: p.gy * cellH + cellH / 2,
+    }));
+    [visBall] = [gridToPx(state.ballX, state.ballY)];
+    lastLogLen = 0;
+    logEl.innerHTML = '';
+    refreshPanels();
+  }
+
+  function gridToPx(gx, gy) {
+    return [gx * cellW + cellW / 2, gy * cellH + cellH / 2];
+  }
+
+  function drawPitch() {
+    ctx.fillStyle = '#1c6b34';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
+    ctx.beginPath();
+    ctx.moveTo(canvas.width / 2, 4);
+    ctx.lineTo(canvas.width / 2, canvas.height - 4);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(canvas.width / 2, canvas.height / 2, 60, 0, Math.PI * 2);
+    ctx.stroke();
+    // goal boxes
+    ctx.strokeRect(4, canvas.height / 2 - 90, 90, 180);
+    ctx.strokeRect(canvas.width - 94, canvas.height / 2 - 90, 90, 180);
+  }
+
+  // "only show players involved in the beat" — the full 22-player shape is still
+  // simulated (state.teams / gx,gy for everyone), but we only ever DRAW the two
+  // players state.contestA/contestB actually duelling in the current phase, so the
+  // screen is never busier than 1-vs-1 (+ the ball).
+  function visFor(player) {
+    return player ? vis.find(v => v.p === player) : null;
+  }
+
+  function drawOnePlayer(v, offsetX) {
+    if (!v) return;
+    const x = v.px + offsetX, y = v.py;
+    const color = v.p.team === 0 ? '#4da3ff' : '#ff5c5c';
+    ctx.beginPath();
+    ctx.fillStyle = color;
+    ctx.arc(x, y, v.p.isYou ? 13 : 10, 0, Math.PI * 2);
+    ctx.fill();
+    if (v.p.isYou) {
+      ctx.strokeStyle = '#ffd54a';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+    if (v.p.role === 'GK') {
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 10px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText(v.p.role.replace(/[12]$/, '') + (v.p.isYou ? ' (YOU)' : ''), x, y - (v.p.isYou ? 20 : 16));
+  }
+
+  function involvesYou() {
+    return (state.contestA && state.contestA.isYou) || (state.contestB && state.contestB.isYou);
+  }
+
+  function drawPlayers() {
+    if (!involvesYou()) {
+      // Fast-forwarded past this beat because YOU weren't in it — don't draw
+      // stale dots from whatever the last AI-only duel happened to be.
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.font = '13px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('… diễn biến khác trên sân (xem log) …', canvas.width / 2, canvas.height / 2);
+      return;
+    }
+    const a = visFor(state.contestA);
+    const b = visFor(state.contestB);
+    // Same target cell (they're duelling for the same ball) -> nudge left/right
+    // so the two dots don't sit exactly on top of each other.
+    drawOnePlayer(a, a && b ? -12 : 0);
+    drawOnePlayer(b, a && b ? 12 : 0);
+  }
+
+  function drawBall() {
+    ctx.beginPath();
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#222';
+    ctx.lineWidth = 1.5;
+    ctx.arc(visBall[0], visBall[1], 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Focus camera: renders a zoomed-in crop around the ball (like a broadcast camera),
+  // instead of the full pitch with all 22 dots always visible. The SIMULATION is
+  // untouched — all 22 players still get computed every phase; this only changes
+  // what fraction of the pitch is drawn on screen.
+  const FOCUS_ZOOM = 2.6;
+  const focusToggle = document.getElementById('focusToggle');
+
+  // Decision mode: when it's YOU on the ball (state.awaitingDecision), the sim pauses
+  // and we swap the pitch for just a few clickable choice-dots — same "only show who's
+  // involved" idea, applied to the player's own options instead of 22 teammates.
+  const DECISION_OPTIONS = [
+    { action: 'shoot', label: '🎯 Sút luôn', desc: 'An toàn — xác suất trung bình', x: canvas.width * 0.2, y: canvas.height * 0.5, r: 42, color: '#4da3ff' },
+    { action: 'challenge', label: '🥊 Qua người (CB)', desc: 'Đấu dribble vs CB — thắng thì +góc sút, thua thì mất bóng luôn', x: canvas.width * 0.5, y: canvas.height * 0.5, r: 42, color: '#ffb84d' },
+    { action: 'pass', label: '➡️ Chuyền cho AM', desc: 'An toàn hơn, để AM dứt điểm bằng stat của nó', x: canvas.width * 0.8, y: canvas.height * 0.5, r: 42, color: '#7ee787' },
+  ];
+
+  function drawDecision() {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 16px system-ui';
+    ctx.fillText('🧑 YOU có bóng trước khung thành — chọn cách xử lý:', canvas.width / 2, 60);
+    for (const opt of DECISION_OPTIONS) {
+      ctx.beginPath();
+      ctx.fillStyle = opt.color;
+      ctx.arc(opt.x, opt.y, opt.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = '#111';
+      ctx.font = 'bold 13px system-ui';
+      wrapText(opt.label, opt.x, opt.y - 4, 150, 15);
+      ctx.fillStyle = '#fff';
+      ctx.font = '10.5px system-ui';
+      wrapText(opt.desc, opt.x, opt.y + opt.r + 16, 190, 13);
+    }
+  }
+
+  function wrapText(text, cx, startY, maxWidth, lineHeight) {
+    const words = text.split(' ');
+    const lines = [];
+    let line = '';
+    for (const w of words) {
+      const test = line ? line + ' ' + w : w;
+      if (ctx.measureText(test).width > maxWidth && line) {
+        lines.push(line);
+        line = w;
+      } else {
+        line = test;
+      }
+    }
+    if (line) lines.push(line);
+    lines.forEach((l, i) => ctx.fillText(l, cx, startY + i * lineHeight));
+  }
+
+  canvas.addEventListener('click', function (e) {
+    if (!state || !state.awaitingDecision) return;
+    const rect = canvas.getBoundingClientRect();
+    const cx = (e.clientX - rect.left) * (canvas.width / rect.width);
+    const cy = (e.clientY - rect.top) * (canvas.height / rect.height);
+    for (const opt of DECISION_OPTIONS) {
+      const d = Math.hypot(cx - opt.x, cy - opt.y);
+      if (d <= opt.r) {
+        MatchSim.chooseShotAction(state, opt.action);
+        refreshPanels();
+        if (!state.finished) runMatch();
+        else {
+          startBtn.textContent = 'Full time';
+          replayBtn.disabled = false;
+          newBtn.disabled = false;
+        }
+        return;
+      }
+    }
+  });
+
+  function render() {
+    for (const v of vis) {
+      const [tx, ty] = gridToPx(v.p.gx, v.p.gy);
+      v.px += (tx - v.px) * 0.12;
+      v.py += (ty - v.py) * 0.12;
+    }
+    const [ballTargetX, ballTargetY] = gridToPx(state.ballX, state.ballY);
+    visBall[0] += (ballTargetX - visBall[0]) * 0.18;
+    visBall[1] += (ballTargetY - visBall[1]) * 0.18;
+
+    if (state.awaitingDecision) {
+      drawPitch();
+      drawDecision();
+      requestAnimationFrame(render);
+      return;
+    }
+
+    if (!involvesYou()) {
+      // Nothing YOU-relevant on screen right now — plain pitch + idle hint,
+      // no zoom/ball (would be a stale position from the last AI-only beat).
+      drawPitch();
+      drawPlayers();
+      requestAnimationFrame(render);
+      return;
+    }
+
+    ctx.save();
+    if (focusToggle.checked) {
+      ctx.beginPath();
+      ctx.rect(0, 0, canvas.width, canvas.height);
+      ctx.clip();
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.scale(FOCUS_ZOOM, FOCUS_ZOOM);
+      ctx.translate(-visBall[0], -visBall[1]);
+    }
+    drawPitch();
+    drawPlayers();
+    drawBall();
+    ctx.restore();
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+
+  function refreshPanels() {
+    scoreEl.textContent = `${state.score[0]} - ${state.score[1]}`;
+    const total = state.stats.possessionTicks[0] + state.stats.possessionTicks[1];
+    const possA = total ? Math.round((state.stats.possessionTicks[0] / total) * 100) : 50;
+    statsEl.innerHTML = `Possession: ${possA}% – ${100 - possA}%<br>` +
+      `Shots: ${state.stats.shots[0]} (${state.stats.sot[0]} on target) – ${state.stats.shots[1]} (${state.stats.sot[1]} on target)`;
+    for (; lastLogLen < state.log.length; lastLogLen++) {
+      const line = state.log[lastLogLen];
+      const div = document.createElement('div');
+      div.textContent = line;
+      if (line.includes('GOAL')) div.className = 'goal';
+      else if (line.includes('YOU')) div.className = 'you';
+      logEl.appendChild(div);
+    }
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  let timer = null;
+
+  function runMatch() {
+    if (timer) clearInterval(timer);
+    startBtn.disabled = true;
+    replayBtn.disabled = true;
+    newBtn.disabled = true;
+    startBtn.textContent = 'Match running…';
+    timer = setInterval(function () {
+      // Fast-forward through beats that don't involve YOU — resolve them
+      // instantly (still logged in the commentary feed) and only stop the
+      // pacing/animation on a beat where YOU are one of the two dots.
+      let guard = 0;
+      do {
+        MatchSim.stepPossession(state);
+        guard++;
+      } while (
+        !state.finished && !state.awaitingDecision &&
+        !(state.contestA && state.contestA.isYou) &&
+        !(state.contestB && state.contestB.isYou) &&
+        guard < MatchSim.MAX_TICKS
+      );
+      refreshPanels();
+      if (state.awaitingDecision) {
+        clearInterval(timer);
+        timer = null;
+        startBtn.textContent = 'Your call…';
+        return;
+      }
+      if (state.finished) {
+        clearInterval(timer);
+        timer = null;
+        startBtn.textContent = 'Full time';
+        replayBtn.disabled = false;
+        newBtn.disabled = false;
+      }
+    }, parseInt(document.getElementById('speed').value, 10));
+  }
+
+  startBtn.addEventListener('click', function () {
+    if (timer) return;
+    runMatch();
+  });
+
+  replayBtn.addEventListener('click', function () {
+    // Same seed => same deterministic match, replayed from kickoff.
+    newMatch(seed);
+    startBtn.disabled = false;
+    startBtn.textContent = '▶ Kick off';
+    runMatch();
+  });
+
+  newBtn.addEventListener('click', function () {
+    if (timer) { clearInterval(timer); timer = null; }
+    newMatch(Math.floor(Math.random() * 1e9));
+    startBtn.disabled = false;
+    startBtn.textContent = '▶ Kick off';
+    replayBtn.disabled = true;
+  });
+
+  newMatch(seed);
+})();
+</script>
+</body>
+</html>

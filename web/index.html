@@ -19,6 +19,7 @@
     .hidden { display: none; }
     #status { color: #9fd3a8; }
     .choices button { display: block; width: 100%; text-align: left; margin: .3rem 0; }
+    .career-icon { vertical-align: middle; margin-right: .35rem; image-rendering: pixelated; }
   </style>
 </head>
 <body>
@@ -45,19 +46,19 @@
     <select id="league"></select>
     <label>Club</label>
     <select id="club"></select>
-    <p><button id="start">Start career</button></p>
+    <p><button id="start"><img class="career-icon" src="assets/career/start.png" width="32" height="32" alt="">Start career</button></p>
     <pre id="setup-log" class="hidden"></pre>
   </section>
 
   <section id="game" class="hidden">
     <pre id="status"></pre>
     <div>
-      <button id="train">Train</button>
-      <button id="rest">Rest</button>
-      <button id="friendly">Play Friendly</button>
-      <button id="play">Play Match</button>
+      <button id="train"><img class="career-icon" src="assets/career/train.png" width="32" height="32" alt="">Train</button>
+      <button id="rest"><img class="career-icon" src="assets/career/rest.png" width="32" height="32" alt="">Rest</button>
+      <button id="friendly"><img class="career-icon" src="assets/career/friendly.png" width="32" height="32" alt="">Play Friendly</button>
+      <button id="play"><img class="career-icon" src="assets/career/play.png" width="32" height="32" alt="">Play Match</button>
       <button id="skip">Skip Match</button>
-      <button id="season-end">Season End</button>
+      <button id="season-end"><img class="career-icon" src="assets/career/season-end.png" width="32" height="32" alt="">Season End</button>
       <button id="next-season">Next Season</button>
       <button id="save">Save</button>
       <button id="load">Load</button>

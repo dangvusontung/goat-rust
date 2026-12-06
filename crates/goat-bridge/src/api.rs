@@ -60,13 +60,6 @@ static BEAT_LIB: Mutex<Option<BeatLibrary>> = Mutex::new(None);
 /// rebuilt from the seed, same "seed is the universe" pattern the crate uses elsewhere.
 static WORLD_CACHE: Mutex<Option<(u64, Arc<WorldGenesis>)>> = Mutex::new(None);
 
-/// Fixed seed used only for the pre-game club/nation/league picker (`list_clubs`), which
-/// has no `WorldState` (and therefore no real `world_seed`) to key off yet — `new_game`'s
-/// own `seed` argument is what actually seeds the played world. Flutter should treat the
-/// picker's club identities as flavor for club/nation/league *shape* (names, tiers,
-/// strengths) rather than as guaranteed-stable ids across into the real game world.
-const PICKER_WORLD_SEED: u64 = 0;
-
 /// Get (building + caching if needed) the `WorldGenesis` for `world_seed`.
 fn get_world(world_seed: u64) -> Arc<WorldGenesis> {
     let mut lock = WORLD_CACHE.lock().expect("world cache lock poisoned");
@@ -80,17 +73,13 @@ fn get_world(world_seed: u64) -> Arc<WorldGenesis> {
     world
 }
 
-/// Bundled beats.json compiled into the binary as a fallback.
-const BUNDLED_BEATS_JSON: &str = include_str!("../../../beats.json");
-
 fn with_beat_lib<F, T>(f: F) -> T
 where
     F: FnOnce(&BeatLibrary) -> T,
 {
     let mut lock = BEAT_LIB.lock().expect("beat_lib lock poisoned");
     if lock.is_none() {
-        *lock =
-            Some(BeatLibrary::load(BUNDLED_BEATS_JSON).expect("bundled beats.json must be valid"));
+        *lock = Some(BeatLibrary::live(Default::default()));
     }
     f(lock.as_ref().unwrap())
 }
@@ -368,6 +357,8 @@ pub struct BeatChoiceDto {
 }
 
 pub struct ActiveBeatDto {
+    pub pitch_zone: Option<u8>,
+    pub situation: String,
     pub beat_id: u32,
     pub setup: String,
     pub choices: Vec<BeatChoiceDto>,
@@ -671,6 +662,8 @@ fn beat_to_dto(
     opp_name: &str,
 ) -> ActiveBeatDto {
     ActiveBeatDto {
+        pitch_zone: ms.pitch_zone(),
+        situation: beat.situation_id.clone(),
         beat_id: 0, // situation id is now a string; use 0 as placeholder
         setup: beat.setup.clone(),
         choices: beat
@@ -711,9 +704,9 @@ pub fn load_beat_library(json: String) -> bool {
     }
 }
 
-/// List all clubs across all divisions for the new-game picker.
-pub fn list_clubs() -> Vec<ClubDto> {
-    let world = get_world(PICKER_WORLD_SEED);
+/// List clubs for the same world seed that will be passed to `new_game`.
+pub fn list_clubs(seed: u64) -> Vec<ClubDto> {
+    let world = get_world(seed);
     let mut result = Vec::new();
     for (div_idx, league) in world.leagues.iter().enumerate() {
         for &club_id in &league.clubs {
@@ -749,9 +742,6 @@ pub fn new_game(
     primary_role: Option<u8>,
 ) -> GoatGameState {
     let club_id = club_id as usize;
-    // The actual played world is generated from `seed` (the real game seed), not
-    // `PICKER_WORLD_SEED` — `club_id` is treated as a stable index into whichever world
-    // is generated (see `PICKER_WORLD_SEED`'s doc comment above).
     let world = get_world(seed);
     let club = &world.clubs[club_id];
 
@@ -1365,7 +1355,11 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
                     player_traits: PlayerTraits::default(),
                 };
 
-                let result = with_beat_lib(|lib| auto_play_match(lib, setup, &mut match_rng));
+                let result = auto_play_match(
+                    &BeatLibrary::live(goat_match::sim::Temperament::from_seed(state.world_seed)),
+                    setup,
+                    &mut match_rng,
+                );
 
                 let stars = "★".repeat((result.player_output / 20 + 1).clamp(1, 5) as usize)
                     + &"☆".repeat(5 - (result.player_output / 20 + 1).clamp(1, 5) as usize);
@@ -2211,7 +2205,11 @@ pub fn start_interactive_match() -> Option<ActiveBeatDto> {
             player_traits: PlayerTraits::default(),
         };
 
-        let ms = with_beat_lib(|lib| start_match(lib, setup, &mut rng));
+        let ms = start_match(
+            &BeatLibrary::live(goat_match::sim::Temperament::from_seed(s.world_seed)),
+            setup,
+            &mut rng,
+        );
         Some(ActiveMatchSession {
             state: ms,
             rng,
@@ -2243,6 +2241,14 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
     let prev_red_card = session.state.red_card;
     let prev_output = session.state.player_output;
 
+    if session
+        .state
+        .current_beat()
+        .is_some_and(|b| usize::from(choice_idx) >= b.choices.len())
+    {
+        *ACTIVE_MATCH.lock().unwrap() = Some(session);
+        return None;
+    }
     session.state = with_beat_lib(|lib| {
         advance_beat(
             session.state.clone(),
@@ -2472,4 +2478,190 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
             game_state: None,
         })
     }
+}
+
+/// Transient P0 view. No access to the active career or save slot.
+pub struct TrialView {
+    pub title: String,
+    pub cue: String,
+    pub choices: Vec<String>,
+    pub history: Vec<String>,
+    pub done: bool,
+}
+
+/// Replay at most 60 ticks and their decisions. Keeping the short command list
+/// in the route avoids global session state and stale cross-route commands.
+#[flutter_rust_bridge::frb(sync)]
+pub fn trial_match(
+    seed: u32,
+    short: bool,
+    deep: bool,
+    bench: bool,
+    pressure: u8,
+    commands: Vec<i32>,
+) -> TrialView {
+    use goat_match::flow::{Input, Style, Trial};
+    let mut input = Input::demo(seed.into());
+    input.style = if short { Style::Short } else { Style::Direct };
+    input.high_line = !deep;
+    input.on_pitch = !bench;
+    input.pressure = pressure.min(100);
+    let mut t = Trial::new(input, 1).expect("validated demo");
+    let mut turns = 0;
+    for command in commands.into_iter().take(120) {
+        let token = t.token();
+        if let Some(d) = t.waiting() {
+            let a = if command == -2 {
+                Some(d.preferred)
+            } else {
+                d.actions.get(command as usize).copied()
+            };
+            if let Some(action) = a {
+                if t.choose(token, action) {
+                    turns += 1;
+                }
+            }
+        } else if command == -1 {
+            t.advance(token);
+        }
+    }
+    let [home, away] = t.score();
+    let time = if t.finished() {
+        "Hết 15 phút".into()
+    } else {
+        format!("Phút {} / 15", t.minute())
+    };
+    TrialView {
+        title: format!(
+            "{time}   ·   {home} – {away}\nSức {}   ·   {turns} lượt",
+            t.stamina()
+        ),
+        cue: t.waiting().map(|d| d.cue.to_owned()).unwrap_or_default(),
+        choices: t
+            .waiting()
+            .into_iter()
+            .flat_map(|d| d.actions.iter().map(|a| a.label().to_owned()))
+            .collect(),
+        history: t
+            .events()
+            .iter()
+            .rev()
+            .skip(usize::from(t.waiting().is_some()))
+            .map(|e| {
+                format!(
+                    "{}′   {}   ({}–{}, sức {})",
+                    e.minute, e.message, e.score[0], e.score[1], e.stamina
+                )
+            })
+            .collect(),
+        done: t.finished(),
+    }
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn trial_contract(branch: u8) -> TrialView {
+    use goat_core::promise::{trial, Package, Status};
+    let offer = trial::offer();
+    let mut v = TrialView {
+        title: "Hợp đồng mẫu".into(),
+        cue: trial::preview(&offer),
+        choices: vec!["1 · Ký gói linh hoạt".into(), "2 · Ký gói cam kết".into()],
+        history: vec![],
+        done: false,
+    };
+    if !(1..=4).contains(&branch) {
+        return v;
+    }
+    let mut c = offer
+        .sign(if branch == 1 {
+            Package::Flexible
+        } else {
+            Package::Promised
+        })
+        .unwrap();
+    v.history.push(trial::signed(&c));
+    v.done = true;
+    v.choices.clear();
+    v.cue = trial::FLEXIBLE.into();
+    if c.progress().is_some() {
+        for f in trial::fixtures() {
+            let credit = c.record(&f).unwrap();
+            let p = c.progress().unwrap();
+            v.history.push(trial::receipt(f.id.number, credit, p));
+            match p.status {
+                Status::Fulfilled => {
+                    v.cue = trial::FULFILLED.into();
+                    break;
+                }
+                Status::Breached if branch == 3 => {
+                    c.request_exit().unwrap();
+                    v.cue = trial::EXIT.into();
+                    break;
+                }
+                Status::Breached if branch == 4 && p.can_extend() => {
+                    c.extend().unwrap();
+                }
+                Status::Breached => {
+                    v.done = false;
+                    v.title = "CLB thất hứa".into();
+                    v.cue = v.history.pop().unwrap();
+                    v.choices.push("Xin ra đi miễn phạt".into());
+                    if p.can_extend() {
+                        v.choices.push("Cho HLV thêm 2 trận".into());
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    v.history.reverse();
+    v
+}
+
+/// Independent native pitch session. Requests use tick and session guards.
+pub fn pitch_request(command: String) -> Result<String, String> {
+    use goat_match::pitch2d::Match;
+    use serde_json::{json, Value};
+    struct Session {
+        id: u64,
+        game: Match,
+        tick: usize,
+        previous: Option<(Match, usize)>,
+    }
+    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+    let v: Value = serde_json::from_str(&command).map_err(|e| e.to_string())?;
+    let mut guard = SESSION.lock().map_err(|_| "Session locked")?;
+    if let Some(seed) = v["seed"].as_u64() {
+        let id = guard.as_ref().map_or(1, |s| s.id + 1);
+        let mut game = Match::new(seed as u32, true, None);
+        let batch = game.advance(None)?;
+        *guard = Some(Session {
+            id,
+            game,
+            tick: batch.frames.len() - 1,
+            previous: None,
+        });
+        return serde_json::to_string(&(id, batch)).map_err(|e| e.to_string());
+    }
+    let s = guard.as_mut().ok_or("No session")?;
+    if v["id"] != s.id || v["tick"] != s.tick {
+        return Err("Stale session".into());
+    }
+    if let Some(x) = v["x"].as_f64() {
+        return Ok(json!(s.game.point_options(x, v["y"].as_f64().ok_or("Invalid y")?)).to_string());
+    }
+    if v["undo"] == true {
+        let (game, tick) = s.previous.take().ok_or("No previous decision")?;
+        s.game = game;
+        s.tick = tick;
+        return Ok(json!(tick).to_string());
+    }
+    let previous = (s.game.clone(), s.tick);
+    let batch = s
+        .game
+        .advance(Some(v.get("pick").ok_or("Missing action")?))?;
+    s.previous = Some(previous);
+    s.tick += batch.frames.len();
+    serde_json::to_string(&batch).map_err(|e| e.to_string())
 }

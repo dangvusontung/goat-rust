@@ -32,13 +32,21 @@ they are.
    `golden_generate` values MUST stay frozen.
 2. **Bridge:** `new_game` gains `primary_role: Option<u8>` (RoleId discriminant 0..13);
    `list_roles_for_creation()` or reuse of `get_roles()` metadata (name + family) for
-   the picker. Requires `flutter_rust_bridge_codegen generate` (toolchain confirmed
-   working, 2.12.0).
+   the picker. Requires `flutter_rust_bridge_codegen generate` (toolchain now stood up
+   by TASK-BRIDGE-refresh Slice B.0, pinned `=2.9.0` — the `2.12.0` this line
+   originally referenced was a stray, uncorrected pin; regen with the real toolchain).
 3. **Bridge match setup:** use `view.primary_position` for `MatchSetup.player_role`
    instead of the per-family hardcode — in BOTH `play_round` and
    `start_interactive_match`. NOTE: this changes match-sim outputs for existing
    seeds even without role choice, so gate it carefully (it is arguably a separate,
    pre-existing bug).
+
+   **Decision (Tùng, 2026-08-07): fix in the same task, not split off.** "Có bug là
+   fix luôn" — bundle the bug fix with the feature rather than tracking the breaking
+   seed-output change as a separate task. Dev should still call out the seed-output
+   change explicitly in the commit message / DoD report (existing saves/replays on a
+   fixed seed will see different match results after this lands), same as any other
+   behavior-changing fix in this codebase.
 
 ## Tests
 
