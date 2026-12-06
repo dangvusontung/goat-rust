@@ -5,6 +5,7 @@ web/pkg-node/
 .DS_Store
 **/.DS_Store
 /dist/
+/tasks/logs/
 **/build/
 **/.dart_tool/
 **/.gradle/
