@@ -987,3 +987,27 @@ fn club_picker_matches_played_world_after_changing_seed() {
         assert_eq!(state.div_name, picked.div_name);
     }
 }
+
+#[test]
+fn async_world_summaries_keep_the_active_game_readable() {
+    let _g = serial();
+    let before = api::new_game(NAME.into(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO, None);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            start.wait();
+            for _ in 0..4 {
+                assert_eq!(api::get_world_standings().len(), 60);
+                let verdict = api::get_rival_verdict();
+                assert!(verdict.has_rival || verdict.weak_era);
+            }
+        });
+        start.wait();
+        while !worker.is_finished() {
+            let current = api::get_state().expect("summary queries must not remove GAME");
+            assert_eq!(current.season_round, before.season_round);
+            std::thread::yield_now();
+        }
+        worker.join().unwrap();
+    });
+}

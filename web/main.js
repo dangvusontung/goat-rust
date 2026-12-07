@@ -37,8 +37,9 @@ function renderState(s) {
   // Pre-season swaps the league-match buttons for the friendly/rest pair.
   $('friendly').classList.toggle('hidden', !s.pre_season);
   $('rest').classList.toggle('hidden', !s.pre_season);
-  $('play').classList.toggle('hidden', s.pre_season);
-  $('skip').classList.toggle('hidden', s.pre_season);
+  $('play').classList.toggle('hidden', !s.match_due);
+  $('skip').classList.toggle('hidden', !s.match_due);
+  $('ff').disabled = s.pre_season || s.season_over || s.match_due;
   const tbody = $('table').querySelector('tbody');
   tbody.innerHTML = '';
   for (const r of s.table) {

@@ -52,7 +52,7 @@ fn live_league_clubs(world: &WorldGenesis, state: &WorldState, league_id: usize)
 
 static GAME: Mutex<Option<WorldState>> = Mutex::new(None);
 static ACTIVE_MATCH: Mutex<Option<ActiveMatchSession>> = Mutex::new(None);
-static BEAT_LIB: Mutex<Option<BeatLibrary>> = Mutex::new(None);
+static BEAT_LIB: Mutex<Option<Arc<BeatLibrary>>> = Mutex::new(None);
 /// Cache of the last generated `WorldGenesis`, keyed by `world_seed`. Building the
 /// ~1,200-club world is not free, and every session-scoped function below is keyed off
 /// a single `world_seed` (the one on the active `WorldState`), so a one-entry cache
@@ -80,15 +80,13 @@ fn get_world(world_seed: u64) -> Arc<WorldGenesis> {
     world
 }
 
-fn with_beat_lib<F, T>(f: F) -> T
-where
-    F: FnOnce(&BeatLibrary) -> T,
-{
-    let mut lock = BEAT_LIB.lock().expect("beat_lib lock poisoned");
-    if lock.is_none() {
-        *lock = Some(BeatLibrary::live(Default::default()));
-    }
-    f(lock.as_ref().unwrap())
+fn match_beat_library(seed: u64) -> Arc<BeatLibrary> {
+    let override_lib = BEAT_LIB.lock().expect("beat_lib lock poisoned").clone();
+    override_lib.unwrap_or_else(|| {
+        Arc::new(BeatLibrary::live(goat_match::sim::Temperament::from_seed(
+            seed,
+        )))
+    })
 }
 
 fn with_state<F, T>(f: F) -> T
@@ -124,6 +122,7 @@ fn take_state() -> WorldState {
 }
 
 struct ActiveMatchSession {
+    library: Arc<BeatLibrary>,
     state: ActiveMatchState,
     rng: GoatRng,
     round: usize,
@@ -704,11 +703,12 @@ pub fn has_active_game() -> bool {
     GAME.lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
-/// Load the beat library from a JSON string (call once at app start with the bundled asset).
+/// Set the authored beat library for future matches. Without an override, matches use
+/// the seeded live engine. A match keeps its starting library until full time.
 pub fn load_beat_library(json: String) -> bool {
     match BeatLibrary::load(&json) {
         Ok(lib) => {
-            *BEAT_LIB.lock().expect("beat_lib lock poisoned") = Some(lib);
+            *BEAT_LIB.lock().expect("beat_lib lock poisoned") = Some(Arc::new(lib));
             true
         }
         Err(_) => false,
@@ -1103,27 +1103,21 @@ pub struct RivalVerdictDto {
 /// batch-tick up to the current season (same call shape the TUI's generation
 /// screen uses).
 pub fn get_rival_verdict() -> RivalVerdictDto {
-    let state = take_state();
-    let world = get_world(state.world_seed);
+    let (seed, season, goals, titles) = with_state(|s| {
+        (
+            s.world_seed,
+            s.season_number,
+            s.pc_career_goals,
+            s.pc_league_titles,
+        )
+    });
+    let world = get_world(seed);
     let league_clubs = world.static_league_clubs();
-    let mut pop = goat_world::population::genesis(state.world_seed, &world);
-    for s in 1..=state.season_number.max(1) {
-        goat_world::batch_tick::batch_tick_season(
-            &mut pop,
-            &world,
-            &league_clubs,
-            state.world_seed,
-            s,
-            s * 52,
-        );
+    let mut pop = goat_world::population::genesis(seed, &world);
+    for s in 1..=season.max(1) {
+        goat_world::batch_tick::batch_tick_season(&mut pop, &world, &league_clubs, seed, s, s * 52);
     }
-    let verdict = goat_world::rival::crystallise_rival(
-        &pop,
-        16 * 52,
-        state.pc_career_goals,
-        state.pc_league_titles,
-    );
-    set_state(state);
+    let verdict = goat_world::rival::crystallise_rival(&pop, 16 * 52, goals, titles);
     match verdict {
         goat_world::rival::RivalVerdict::Rival {
             name,
@@ -1160,20 +1154,19 @@ pub struct LeagueSummaryDto {
 /// One summary line per league (champion + top scorer) for the current season
 /// — the batch-tick summary view, D3-shaped (no raw population).
 pub fn get_world_standings() -> Vec<LeagueSummaryDto> {
-    let state = take_state();
-    let world = get_world(state.world_seed);
+    let (seed, season) = with_state(|s| (s.world_seed, s.season_number.max(1)));
+    let world = get_world(seed);
     let league_clubs = world.static_league_clubs();
-    let mut pop = goat_world::population::genesis(state.world_seed, &world);
-    let season = state.season_number.max(1);
+    let mut pop = goat_world::population::genesis(seed, &world);
     let (results, _tables) = goat_world::batch_tick::batch_tick_season(
         &mut pop,
         &world,
         &league_clubs,
-        state.world_seed,
+        seed,
         season,
         season * 52,
     );
-    let out = results
+    results
         .iter()
         .map(|r| {
             let league = &world.leagues[r.division];
@@ -1186,16 +1179,13 @@ pub fn get_world_standings() -> Vec<LeagueSummaryDto> {
                 top_scorer_goals: r.top_scorer_goals,
             }
         })
-        .collect();
-    set_state(state);
-    out
+        .collect()
 }
 
 /// Debug fingerprint of the loaded world (B.3) — a compact identity line a UI
 /// can show in a debug corner to prove two saves share (or don't) a universe.
 pub fn get_world_fingerprint() -> String {
-    let state = take_state();
-    let seed = state.world_seed;
+    let seed = with_state(|s| s.world_seed);
     let world = get_world(seed);
     let first_club = world
         .clubs
@@ -1207,16 +1197,14 @@ pub fn get_world_fingerprint() -> String {
         .last()
         .map(|c| c.name.clone())
         .unwrap_or_default();
-    let out = format!(
+    format!(
         "seed {seed} · {} nations · {} leagues · {} clubs · first {} · last {}",
         world.nations.len(),
         world.leagues.len(),
         world.clubs.len(),
         first_club,
         last_club
-    );
-    set_state(state);
-    out
+    )
 }
 
 // ── Retirement + final verdict (B.4) ─────────────────────────────────────────
@@ -1238,8 +1226,7 @@ pub struct SchoolVerdictDto {
 /// they disagree by design (bible §8.1). Built from the same LegacyEvidence +
 /// axes + all_rankings pipeline the TUI's legacy screen uses.
 pub fn get_final_verdict() -> Vec<SchoolVerdictDto> {
-    let state = take_state();
-    let ev = goat_meta::legacy::LegacyEvidence {
+    let ev = with_state(|state| goat_meta::legacy::LegacyEvidence {
         career_goals: state.pc_career_goals,
         career_matches: state.pc_career_matches,
         career_output_sum: state.pc_career_output_sum,
@@ -1257,10 +1244,9 @@ pub fn get_final_verdict() -> Vec<SchoolVerdictDto> {
         career_international_goals: state.pc_career_international_goals,
         career_world_cups_won: state.pc_career_world_cups_won,
         career_continental_championships_won: state.pc_career_continental_championships_won,
-    };
+    });
     let axes = goat_meta::legacy::compute_axes(&ev);
     let rankings = goat_meta::pantheon::all_rankings(&ev, &axes);
-    set_state(state);
     rankings
         .iter()
         .enumerate()
@@ -1381,11 +1367,8 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
                     sub_context: None,
                 };
 
-                let result = auto_play_match(
-                    &BeatLibrary::live(goat_match::sim::Temperament::from_seed(state.world_seed)),
-                    setup,
-                    &mut match_rng,
-                );
+                let result =
+                    auto_play_match(&match_beat_library(state.world_seed), setup, &mut match_rng);
 
                 let stars = "★".repeat((result.player_output / 20 + 1).clamp(1, 5) as usize)
                     + &"☆".repeat(5 - (result.player_output / 20 + 1).clamp(1, 5) as usize);
@@ -1838,6 +1821,11 @@ pub fn get_season_awards() -> Vec<AwardDto> {
 /// Apply end-of-season legacy update (call after rendering awards).
 pub fn apply_season_end() -> GoatGameState {
     let state = take_state();
+    if state.pc_season_banked || state.pc_retired {
+        let dto = build_game_state(&state);
+        set_state(state);
+        return dto;
+    }
     let season_goals = state.pc_season_goals;
     let season_assists = state.pc_season_assists;
     let season_decisive = state.pc_season_decisive_moments;
@@ -2244,12 +2232,10 @@ pub fn start_interactive_match() -> Option<ActiveBeatDto> {
             sub_context: None,
         };
 
-        let ms = start_match(
-            &BeatLibrary::live(goat_match::sim::Temperament::from_seed(s.world_seed)),
-            setup,
-            &mut rng,
-        );
+        let library = match_beat_library(s.world_seed);
+        let ms = start_match(&library, setup, &mut rng);
         Some(ActiveMatchSession {
+            library,
             state: ms,
             rng,
             round,
@@ -2288,14 +2274,12 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
         *ACTIVE_MATCH.lock().unwrap() = Some(session);
         return None;
     }
-    session.state = with_beat_lib(|lib| {
-        advance_beat(
-            session.state.clone(),
-            choice_idx as usize,
-            lib,
-            &mut session.rng,
-        )
-    });
+    session.state = advance_beat(
+        session.state,
+        choice_idx as usize,
+        &session.library,
+        &mut session.rng,
+    );
 
     let last = session.state.moments.last()?;
     let goal_for = session.state.goals_for > prev_goals_for;
@@ -2703,4 +2687,36 @@ pub fn pitch_request(command: String) -> Result<String, String> {
     s.previous = Some(previous);
     s.tick += batch.frames.len();
     serde_json::to_string(&batch).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod beat_override_tests {
+    use super::*;
+
+    #[test]
+    fn loaded_library_drives_auto_and_interactive_matches() {
+        let authored =
+            include_str!("../../../beats.json").replace("\"text\": \"", "\"text\": \"AUTHORED ");
+        assert!(load_beat_library(authored.clone()));
+
+        new_game("Override test".into(), 0, 0, 42, 0, None);
+        let first = start_interactive_match().expect("authored match starts");
+        assert!(first.setup.contains("AUTHORED"), "{}", first.setup);
+
+        assert!(load_beat_library(authored.replace("AUTHORED", "RELOADED")));
+        let outcome = make_beat_choice(0).expect("first choice resolves");
+        let next = outcome
+            .next_beat
+            .expect("first choice does not finish the match");
+        assert!(next.setup.contains("AUTHORED"), "{}", next.setup);
+
+        // Use the same seed and loaded library for a full automatic match.
+        new_game("Override test".into(), 0, 0, 42, 0, None);
+        let (_, result) = play_round(false);
+        assert!(
+            result.moments.iter().any(|m| m.contains("RELOADED")),
+            "{:?}",
+            result.moments
+        );
+    }
 }

@@ -705,7 +705,7 @@ fn run_game_loop(
     // which must be a read-only side trip) — this guard keeps the pipeline itself to
     // exactly one run per season boundary while still letting the post-pipeline menu
     // (and read-only views from it) redisplay freely.
-    let mut season_end_done_for: Option<u32> = None;
+    let mut season_end_done_for = state.pc_season_banked.then_some(state.season_number);
     // Session-local: whether the PC's club is still alive in this season's domestic
     // cup run (Design round 4, Slice 5's playable-gate dispatcher — see
     // `cup_dispatch.rs`'s doc comment for why this is deliberately not persisted in

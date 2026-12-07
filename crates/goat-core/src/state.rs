@@ -129,6 +129,8 @@ pub struct WorldState {
     pub pc_career_output_sum: i64,
     pub pc_best_season_avg_output: i32,
     pub pc_seasons_played: u32,
+    /// Whether the current season has already been counted in career totals.
+    pub pc_season_banked: bool,
     pub pc_decisive_moments: u32,
     /// This season's decisive-moment count, live (BL5.2) — folded into
     /// `pc_decisive_moments` only at ApplySeasonEndLegacy's `decisive_moments`
@@ -398,6 +400,7 @@ impl WorldState {
             pc_career_output_sum: 0,
             pc_best_season_avg_output: 0,
             pc_seasons_played: 0,
+            pc_season_banked: false,
             pc_decisive_moments: 0,
             pc_season_decisive_moments: 0,
             pc_career_clutch_index: 0,
@@ -915,6 +918,10 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             season_world_cups_won,
             season_continental_championships_won,
         } => {
+            if state.pc_season_banked || state.pc_retired {
+                return state;
+            }
+            state.pc_season_banked = true;
             state.pc_career_goals += season_goals;
             state.pc_career_assists += season_assists;
             state.pc_career_matches += season_matches;
@@ -1207,19 +1214,21 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             // decided mid-season) and minus the season-end-only updates that need
             // caller-supplied params (rep overwrites, best-season avg, peak OVR,
             // seasons_played — a partial season is not a completed season).
-            state.pc_career_goals += state.pc_season_goals;
-            state.pc_career_assists += state.pc_season_assists;
-            state.pc_career_matches += state.pc_season_matches;
-            state.pc_career_output_sum += state.pc_season_output as i64;
-            state.pc_career_standout_matches += state.pc_season_standout_matches;
-            state.pc_career_transfer_requests += state.pc_season_transfer_requests;
-            state.pc_career_caps += state.pc_season_caps;
-            state.pc_career_international_goals += state.pc_season_international_goals;
-            state.pc_career_world_cups_won += state.pc_season_world_cups_won;
-            state.pc_career_continental_championships_won +=
-                state.pc_season_continental_championships_won;
-            state.pc_decisive_moments += state.pc_season_decisive_moments;
-            state.pc_career_clutch_index += state.pc_season_clutch_index;
+            if !state.pc_season_banked && !state.pc_retired {
+                state.pc_career_goals += state.pc_season_goals;
+                state.pc_career_assists += state.pc_season_assists;
+                state.pc_career_matches += state.pc_season_matches;
+                state.pc_career_output_sum += state.pc_season_output as i64;
+                state.pc_career_standout_matches += state.pc_season_standout_matches;
+                state.pc_career_transfer_requests += state.pc_season_transfer_requests;
+                state.pc_career_caps += state.pc_season_caps;
+                state.pc_career_international_goals += state.pc_season_international_goals;
+                state.pc_career_world_cups_won += state.pc_season_world_cups_won;
+                state.pc_career_continental_championships_won +=
+                    state.pc_season_continental_championships_won;
+                state.pc_decisive_moments += state.pc_season_decisive_moments;
+                state.pc_career_clutch_index += state.pc_season_clutch_index;
+            }
             // Zero the banked season counters so a repeated Retire can't double-bank,
             // and so the "live career total = career_* + season_*" DTO rule keeps
             // working after retirement (season_* contributes 0).
@@ -1285,6 +1294,7 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
         Intent::StartSeason { fixtures } => {
             state.pc_season_fixtures = fixtures;
             state.season_number += 1;
+            state.pc_season_banked = false;
             state.season_round = 0;
             state.pc_season_goals = 0;
             state.pc_season_assists = 0;
@@ -2269,6 +2279,45 @@ mod tests {
     /// setting `pc_retired` — the ApplySeasonEndLegacy fold arithmetic minus
     /// the awards/title logic. The banked season counters are zeroed so a
     /// repeated Retire cannot double-bank.
+    #[test]
+    fn retirement_does_not_bank_a_completed_season_twice() {
+        let mut s = WorldState::new();
+        s.season_number = 1;
+        s.pc_season_goals = 6;
+        s.pc_season_matches = 11;
+        s.pc_season_output = 715;
+        let bank = || Intent::ApplySeasonEndLegacy {
+            season_goals: 6,
+            season_assists: 0,
+            season_matches: 11,
+            season_output_sum: 715,
+            won_title: true,
+            player_of_year: false,
+            finish_position: 1,
+            decisive_moments: 0,
+            season_clutch_index: 0,
+            new_sporting_rep: 40,
+            new_club_fan_rep: 30,
+            season_standout_matches: 0,
+            season_transfer_requests: 0,
+            season_caps: 0,
+            season_international_goals: 0,
+            season_world_cups_won: 0,
+            season_continental_championships_won: 0,
+        };
+        let s = reduce(s, bank(), &mut make_rng());
+        assert_eq!(s.pc_season_goals, 6, "recaps still need the season totals");
+        let s = reduce(s, bank(), &mut make_rng());
+        let s = reduce(s, Intent::Retire, &mut make_rng());
+        assert!(s.pc_retired);
+        assert_eq!(s.pc_career_goals, 6);
+        assert_eq!(s.pc_career_matches, 11);
+        assert_eq!(s.pc_career_output_sum, 715);
+        assert_eq!(s.pc_league_titles, 1);
+        assert_eq!(s.pc_seasons_played, 1);
+        assert_eq!(s.pc_season_goals, 0);
+    }
+
     #[test]
     fn retire_banks_running_season_into_career_totals() {
         let mut s = WorldState::new();

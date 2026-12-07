@@ -78,7 +78,8 @@ pub const MAGIC: &[u8; 4] = b"GOAT";
 /// PA2 M4). Both parent lines tail-appended different fields under the same
 /// version numbers (local v8–v13 vs remote v8–v20), so neither parent's old
 /// saves are readable — pre-21 saves also fail the SIM_VERSION gate anyway.
-pub const VERSION: u32 = 21;
+/// v22 stores the season banking flag in the retirement byte.
+pub const VERSION: u32 = 22;
 
 /// The SIMULATION-BEHAVIOUR version — independent of the layout VERSION above.
 /// Bump this whenever a change alters sim outcomes without changing the binary layout
@@ -152,6 +153,7 @@ pub struct SaveData {
     // ── Phase 10 lifestyle + retirement ──────────────────────────────────────
     pub pc_lifestyle: u8,
     pub pc_retired: bool,
+    pub pc_season_banked: bool,
     // ── Calendar ─────────────────────────────────────────────────────────────
     pub pc_week_training_done: bool,
     /// Live calendar position in epoch days since career start (v6+).
@@ -335,6 +337,7 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_rival_declared_season: state.pc_rival_declared_season,
         pc_lifestyle: state.pc_lifestyle,
         pc_retired: state.pc_retired,
+        pc_season_banked: state.pc_season_banked,
         pc_week_training_done: state.pc_week_training_done,
         pc_epoch_day: state.pc_epoch_day,
         pc_business_value: state.pc_business_value,
@@ -716,6 +719,7 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_lifestyle_score = goat_fixed::Fixed::raw(data.pc_lifestyle_score);
     state.pc_lifestyle = lifestyle_tier_from_score(state.pc_lifestyle_score);
     state.pc_retired = data.pc_retired;
+    state.pc_season_banked = data.pc_season_banked;
     state.pc_week_training_done = data.pc_week_training_done;
     state.pc_epoch_day = data.pc_epoch_day;
     state.pc_business_value = data.pc_business_value;
@@ -843,7 +847,7 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
     push_u32(&mut v, d.pc_rival_declared_season.unwrap_or(0));
     // Phase 10
     v.push(d.pc_lifestyle);
-    v.push(u8::from(d.pc_retired));
+    v.push(u8::from(d.pc_retired) | (u8::from(d.pc_season_banked) << 1));
     // Calendar
     v.push(u8::from(d.pc_week_training_done));
     push_u32(&mut v, d.pc_epoch_day); // v6+
@@ -1093,7 +1097,13 @@ fn parse(b: &[u8]) -> Result<(SaveData, u32), SaveError> {
     };
     // Phase 10
     let pc_lifestyle = read_u8(b, &mut cur).unwrap_or(1);
-    let pc_retired = read_u8(b, &mut cur).unwrap_or(0) != 0;
+    let retirement_flags = read_u8(b, &mut cur).unwrap_or(0);
+    let pc_retired = retirement_flags & 1 != 0;
+    let pc_season_banked = if ver >= 22 {
+        retirement_flags & 2 != 0
+    } else {
+        season_number > 0 && pc_seasons_played >= season_number
+    };
     // Calendar (v5+; default false for older saves)
     let pc_week_training_done = read_u8(b, &mut cur).unwrap_or(0) != 0;
     // Calendar position (v6+; default 0 for older saves)
@@ -1309,6 +1319,7 @@ fn parse(b: &[u8]) -> Result<(SaveData, u32), SaveError> {
             pc_rival_declared_season,
             pc_lifestyle,
             pc_retired,
+            pc_season_banked,
             pc_week_training_done,
             pc_epoch_day,
             pc_business_value,

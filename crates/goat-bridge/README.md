@@ -19,3 +19,13 @@ This refreshes `crates/goat-bridge/src/frb_generated.rs` and the Dart bindings
 under `app/lib/src/rust/`. Commit both. The codegen auto-aligns the
 `flutter_rust_bridge` version in Cargo.toml to the pinned 2.9.0 — do not bump
 it manually without asking.
+
+## Match libraries and read-only world queries
+
+Matches use the seeded live engine unless `load_beat_library` successfully
+loads authored JSON. The override applies to future automatic and interactive
+matches. An active interactive match keeps the library it started with, even
+if the app loads a different library before full time.
+
+Standings, rival and other world-summary queries read a snapshot of the inputs
+and leave the active game accessible while computing their response.

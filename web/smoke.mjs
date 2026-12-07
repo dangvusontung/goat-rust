@@ -120,6 +120,7 @@ for (const row of st.table.slice(0, 3)) {
 {
   const aa = parse(goat.auto_advance(), 'auto_advance');
   check('auto-advance stops at a due match', aa.stop_reason === 'match_due');
+  check('auto-advance does not spend a due match week', aa.weeks_advanced === 0);
   check(
     'auto-advance reports the next round',
     aa.text.includes('match due: Round 2/38'),
@@ -130,12 +131,26 @@ for (const row of st.table.slice(0, 3)) {
 
 // ── Rest of the season: train() + skip_match() per round ────────────────────
 let alreadyTrainedSeen = false;
-while (!st.season_over) {
+let advancedAcrossBreak = false;
+for (let step = 0; !st.season_over && step < 60; step++) {
+  if (!st.match_due) {
+    const early = JSON.parse(goat.play_match_start());
+    check('interactive match blocked on a break week', !!early.error);
+    const m = parse(goat.skip_match(), 'skip during break');
+    check('skip cannot play the next round early', m.state.season_round === st.season_round);
+    const aa = parse(goat.auto_advance(), 'advance across break');
+    advancedAcrossBreak ||= aa.weeks_advanced > 0;
+    check('idle weeks advance without playing a round',
+      aa.state.pre_season_week > st.pre_season_week && aa.state.season_round === st.season_round);
+    if (aa.state.match_due) check('next match week still allows training', !aa.state.trained_this_week);
+    st = aa.state;
+    continue;
+  }
   const t = parse(goat.train(), 'train');
   if (t.text.includes('already trained')) alreadyTrainedSeen = true;
-  const m = parse(goat.skip_match(), 'skip_match');
-  st = m.state;
+  st = parse(goat.skip_match(), 'skip_match').state;
 }
+check('auto-advance spends at least one idle week', advancedAcrossBreak);
 check('38 rounds played', st.season_round === 38);
 check('season flagged over', st.season_over === true);
 check('already-trained guard fired at least once', alreadyTrainedSeen);
@@ -147,6 +162,8 @@ console.log(
 const se = parse(goat.season_end(), 'season_end');
 console.log('  season_end:');
 for (const line of se.text.split('\n')) console.log(`   ${line}`);
+const seAgain = parse(goat.season_end(), 'repeat season_end');
+check('season end cannot be processed twice', seAgain.text.includes('already been processed'));
 
 const ns = parse(goat.start_next_season(), 'start_next_season');
 console.log('  start_next_season:');
