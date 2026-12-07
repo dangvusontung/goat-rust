@@ -4,6 +4,15 @@
 //!
 //! This crate depends on `goat-core` but is NOT depended on by it.
 //! The TUI links goat-world and goat-core together; goat-core stays headless.
+//!
+//! Two world representations coexist post-merge:
+//! - `world` (origin/main): `WorldGenesis` — 20 real nations × 3 tiers × 20 clubs,
+//!   generated per `world_seed`, with per-club tactical identity, budgets and
+//!   academy boosts. Drives the Round5 economy/scouting/transfer/competition
+//!   modules, the save format, and the bridge/web front-ends.
+//! - `layout` + `worldgen` + `nations` (local PA2/world-scale-up line): the
+//!   50-nation / 2,544-club structural world the local career tooling
+//!   (career-sim, career-batch, orbit overlay, staff) was built on.
 
 pub mod academy;
 pub mod batch_tick;
@@ -13,16 +22,22 @@ pub mod domestic_cup;
 pub mod economy;
 pub mod fixtures;
 pub mod history;
+pub mod layout;
 pub mod manager;
 pub mod names;
 pub mod national_tournament;
+pub mod nations;
+pub mod orbit;
 pub mod population;
 pub mod promotion;
 pub mod rival;
+pub mod scout;
 pub mod scouting;
 pub mod season;
+pub mod staff;
 pub mod transfers;
 pub mod world;
+pub mod worldgen;
 
 pub use academy::{apply_academy_investment, decay_academy_boost, run_academy_investment_pass};
 pub use calendar::{
@@ -40,6 +55,14 @@ pub use economy::{market_valuation, open_transfer_window, total_income};
 pub use fixtures::{
     fixture_for_round, fixtures_for_club, generate_fixtures, round_fixtures, Fixture,
     ROUNDS_PER_SEASON,
+};
+// Local-line structural world (50 nations / 2,544 clubs) — only the names that
+// do NOT collide with `world`'s genesis exports are re-exported at the root;
+// the colliding constants (`NUM_CLUBS`, `CLUBS_PER_DIV`, …) stay path-qualified
+// under `layout::`.
+pub use layout::{
+    club_div_pos, club_division, div_clubs, div_index, facilities_mult, nation_name, NATION_BRAZIL,
+    NATION_ENGLAND,
 };
 pub use manager::{
     apply_manager_identity_shift, hire_replacement, should_fire, Manager, ManagerId, ManagerPool,

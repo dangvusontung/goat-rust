@@ -202,20 +202,29 @@ fn lifestyle_pro_dominates_flashy_across_seeds() {
 /// lifestyle. Balanced is the neutral baseline; Pro lowers injuries + sustains the
 /// peak; Flashy burns the ceiling. Values frozen from first green run — NEVER edit
 /// to fix a failing test; a break here means the lifestyle model changed.
+///
+/// Re-frozen 2026-09-24 (second pass): ENERGY_COST_HIGH 13.0 → 9.0 and
+/// GROWTH_MULT_HIGH 1.5 → 1.8 (see tuning.rs). First pass (18.0 → 13.0) fixed the
+/// energy-auto-downgrade thrash but High still only tied Low's season-curve; this
+/// pass makes High near-sustainable (rarely hits ENERGY_AUTO_DOWNGRADE) with a
+/// decisively higher growth rate than Medium. This test's routine is hardcoded to
+/// High, so injury counts shift again — this time DOWN from the first re-freeze,
+/// because staying near-full energy keeps injury_prob's fatigue term low even
+/// though more weeks are spent at real-High intensity. Peak OVR unmoved.
 #[test]
 fn golden_lifestyle_seed3() {
     // (lifestyle, expected_peak_ovr, expected_injured_weeks)
-    // Re-frozen after BL7 durability/injury-proneness trait (Design round 9): seed 3's
-    // rolled `durability_x10` isn't the neutral midpoint, so injured-week counts shifted
-    // for this seed across all three lifestyle tiers. Expected — this coefficient adds
-    // per-seed injury variance by design (see `week.rs::durability_neutral_value_
-    // reproduces_pre_existing_injury_numbers` for proof the *formula* is unchanged at
-    // neutral durability). Pro-dominates-Flashy ordering (peak and injuries) still
-    // holds, same as before.
+    // RE-FROZEN for the ceiling-lottery restore (intentional): seed 3 now rolls a
+    // ceiling in 70–99 instead of always 99 — this seed draws a modest ceiling, so
+    // peak OVR drops 88 → 64.
+    // RE-FROZEN again at the PA2/origin-main merge (intentional): the merged tree
+    // combines the lottery restore with the local training-intensity ceiling work,
+    // shifting injury counts (Pro/Balanced 66/113 → 101/101, Flashy 158 → 157).
+    // Pro-dominates-Flashy ordering (higher peak, fewer injuries) still holds.
     let golden = [
-        (PROFESSIONAL, 88, 66),
-        (1u8, 88, 113), // Balanced — must match pre-lifestyle behavior
-        (FLASHY, 85, 158),
+        (PROFESSIONAL, 64, 101),
+        (1u8, 64, 101), // Balanced — must match pre-lifestyle behavior
+        (FLASHY, 62, 157),
     ];
     for (lifestyle, exp_peak, exp_inj) in golden {
         let (peak, inj) = run_career(3, lifestyle, 900);

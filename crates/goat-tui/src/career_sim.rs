@@ -13,6 +13,7 @@ use goat_core::{
     positions::{PrimaryPosition, POSITION_WEIGHT_TABLE},
     roles::RoleId,
     state::{reduce, Intent, WorldState},
+    tactical::TacticalProfile,
     week::{Intensity, Routine},
 };
 use goat_fixed::Fixed;
@@ -22,6 +23,7 @@ use goat_match::{
 };
 use goat_rng::{GoatRng, RngSource};
 use goat_traits::PlayerTraits;
+const BEATS_JSON: &str = include_str!("../../../beats.json");
 
 use goat_world::{
     fixture_for_round, rest_weeks_after_round, round_fixtures, sim_team_match,
@@ -31,6 +33,12 @@ use goat_world::{
 #[path = "orbit_fixtures.rs"]
 mod orbit_fixtures;
 use orbit_fixtures::build_season_orbit_fixtures;
+
+/// `MatchSetup::opp_name` is `&'static str`, but generated club names are
+/// owned `String`s. Leak one copy per match — bounded by matches played.
+fn static_name(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
 
 // ── Position selector ─────────────────────────────────────────────────────────
 
@@ -288,7 +296,7 @@ fn main() {
         let opp_str: u8 = args.get(p + 2).and_then(|s| s.parse().ok()).unwrap_or(78);
         use goat_match::beats::ScoreEvent;
 
-        let lib = BeatLibrary::live(goat_match::sim::Temperament::from_seed(seed));
+        let lib = BeatLibrary::load(BEATS_JSON).expect("beats.json must parse");
         let choices = CreationChoices {
             name: "Striker".into(),
             primary_position: PrimaryPosition::ST,
@@ -306,14 +314,22 @@ fn main() {
             player_role: RoleId::CompleteForward,
             player_attrs: pl.current,
             player_familiarity: pl.familiarity,
-            own_strength: 75,
-            opp_strength: opp_str,
-            opp_name: "Rivals FC".to_string(),
+            own_profile: TacticalProfile::derive(75, 1000, seed),
+            opp_profile: TacticalProfile::derive(opp_str, 2000, seed),
+            opp_name: "Rivals FC",
             form: Fixed::from_int(65),
             player_aggression: aggression,
             ref_personality: RefPersonality::from_rng(&mut rp_rng),
             dirty_rep: 50,
             player_traits: PlayerTraits::default(),
+            staff_mods: goat_core::staff::StaffMods::NEUTRAL,
+            own_squad: goat_match::squad::SquadSheet::stub(75, match_seed ^ 0x5A06_0001, (4, 3, 3)),
+            opp_squad: goat_match::squad::SquadSheet::stub(
+                opp_str,
+                match_seed ^ 0x5A06_0002,
+                (4, 3, 3),
+            ),
+            sub_context: None,
         };
         let r = auto_play_match(&lib, setup, &mut GoatRng::new(match_seed));
 
@@ -344,14 +360,21 @@ fn main() {
             format!("{}Y", r.yellow_cards)
         };
         let player_goals = r
-            .moments
+            .goal_credits
             .iter()
-            .filter(|m| matches!(m.goal_event, Some(ScoreEvent::GoalFor)))
+            .filter(|c| {
+                c.event == ScoreEvent::GoalFor && c.scorer == goat_match::beats::GoalActor::Pc
+            })
             .count();
+        // BL5.1 via the credit record (Match Flow marks PC assists as a
+        // GoalFor credit with assist = Pc — there are no `assist_for` moment
+        // events in the merged beats.json).
         let player_assists = r
-            .moments
+            .goal_credits
             .iter()
-            .filter(|m| matches!(m.goal_event, Some(ScoreEvent::AssistFor)))
+            .filter(|c| {
+                c.event == ScoreEvent::GoalFor && c.assist == Some(goat_match::beats::GoalActor::Pc)
+            })
             .count();
         let player_decisive = r
             .moments
@@ -378,7 +401,7 @@ fn main() {
         let seed: u64 = args.get(p + 1).and_then(|s| s.parse().ok()).unwrap_or(7);
         use goat_match::beats::ScoreEvent;
 
-        let lib = BeatLibrary::live(goat_match::sim::Temperament::from_seed(seed));
+        let lib = BeatLibrary::load(BEATS_JSON).expect("beats.json must parse");
         let world = WorldGenesis::generate(seed);
         // Second tier of the first generated nation — analogous to the old hardcoded
         // England Championship slot (DIV_ENG_SEC).
@@ -406,6 +429,7 @@ fn main() {
                 pc_club_idx: pc_club_id as u16,
                 pc_div_idx: div_idx as u8,
                 facilities_mult: world.clubs[pc_club_id].facilities_mult(),
+                staff_mods: goat_world::staff::club_staff_mods(world.clubs[pc_club_id].strength),
                 initial_table: Box::new([0u32; 100]),
             },
             &mut GoatRng::new(0),
@@ -462,14 +486,30 @@ fn main() {
                 player_role: RoleId::CompleteForward,
                 player_attrs: view.current,
                 player_familiarity: view.familiarity,
-                own_strength: world.clubs[pc_club_id].strength,
-                opp_strength: world.clubs[opp].strength,
-                opp_name: world.clubs[opp].name.clone(),
+                own_profile: TacticalProfile::derive(
+                    world.clubs[pc_club_id].strength,
+                    pc_club_id as u32,
+                    seed,
+                ),
+                opp_profile: TacticalProfile::derive(world.clubs[opp].strength, opp as u32, seed),
+                opp_name: static_name(&world.clubs[opp].name),
                 form: state.pc_form,
                 player_aggression: aggression,
                 ref_personality: RefPersonality::from_rng(&mut rp_rng),
                 dirty_rep: state.pc_discipline_rep,
                 player_traits: PlayerTraits::default(),
+                staff_mods: goat_core::staff::StaffMods::NEUTRAL,
+                own_squad: goat_match::squad::SquadSheet::stub(
+                    world.clubs[pc_club_id].strength,
+                    match_seed ^ 0x5A06_0001,
+                    (4, 3, 3),
+                ),
+                opp_squad: goat_match::squad::SquadSheet::stub(
+                    world.clubs[opp].strength,
+                    match_seed ^ 0x5A06_0002,
+                    (4, 3, 3),
+                ),
+                sub_context: None,
             };
             let r = auto_play_match(&lib, setup, &mut GoatRng::new(match_seed));
 
@@ -495,14 +535,19 @@ fn main() {
             }
 
             let goals = r
-                .moments
+                .goal_credits
                 .iter()
-                .filter(|m| matches!(m.goal_event, Some(ScoreEvent::GoalFor)))
+                .filter(|c| {
+                    c.event == ScoreEvent::GoalFor && c.scorer == goat_match::beats::GoalActor::Pc
+                })
                 .count() as u32;
             let assists = r
-                .moments
+                .goal_credits
                 .iter()
-                .filter(|m| matches!(m.goal_event, Some(ScoreEvent::AssistFor)))
+                .filter(|c| {
+                    c.event == ScoreEvent::GoalFor
+                        && c.assist == Some(goat_match::beats::GoalActor::Pc)
+                })
                 .count() as u32;
             let decisive = r
                 .moments
@@ -657,7 +702,7 @@ fn main() {
             .unwrap_or(100);
         let seed: u64 = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(7);
 
-        let lib = BeatLibrary::live(goat_match::sim::Temperament::from_seed(seed));
+        let lib = BeatLibrary::load(BEATS_JSON).expect("beats.json must parse");
         let choices = CreationChoices {
             name: "Striker".into(),
             primary_position: PrimaryPosition::ST,
@@ -688,14 +733,26 @@ fn main() {
                 player_role: RoleId::CompleteForward,
                 player_attrs: p.current,
                 player_familiarity: p.familiarity,
-                own_strength,
-                opp_strength,
-                opp_name: "Rivals FC".to_string(),
+                own_profile: TacticalProfile::derive(own_strength, 1000, seed),
+                opp_profile: TacticalProfile::derive(opp_strength, 2000, match_seed),
+                opp_name: "Rivals FC",
                 form: Fixed::from_int(60),
                 player_aggression: aggression,
                 ref_personality: RefPersonality::from_rng(&mut rp_rng),
                 dirty_rep: 50,
                 player_traits: PlayerTraits::default(),
+                staff_mods: goat_core::staff::StaffMods::NEUTRAL,
+                own_squad: goat_match::squad::SquadSheet::stub(
+                    own_strength,
+                    match_seed ^ 0x5A06_0001,
+                    (4, 3, 3),
+                ),
+                opp_squad: goat_match::squad::SquadSheet::stub(
+                    opp_strength,
+                    match_seed ^ 0x5A06_0002,
+                    (4, 3, 3),
+                ),
+                sub_context: None,
             };
             let r = auto_play_match(&lib, setup, &mut GoatRng::new(match_seed));
 
@@ -999,6 +1056,7 @@ fn main() {
             pc_club_idx: pc_club_id as u16,
             pc_div_idx: div_idx as u8,
             facilities_mult: world.clubs[pc_club_id].facilities_mult(),
+            staff_mods: goat_world::staff::club_staff_mods(world.clubs[pc_club_id].strength),
             initial_table: Box::new([0u32; 100]),
         },
         &mut GoatRng::new(0),

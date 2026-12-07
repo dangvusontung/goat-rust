@@ -47,6 +47,22 @@ pub struct WorldState {
     pub pc_div_idx: u8,
     /// Facilities development multiplier at the PC's club (set from goat-world).
     pub pc_facilities_mult: Fixed,
+    /// Club-staff effect bundle (injury recovery etc.); personal staff upgrades
+    /// merge into this via `StaffMods::best_of`.
+    pub pc_staff_mods: crate::staff::StaffMods,
+    /// The club-provided part of `pc_staff_mods` (kept so firing a personal
+    /// staff member can recompute the merged bundle).
+    pub pc_club_staff_mods: crate::staff::StaffMods,
+    /// Personally hired staff (design C nhóm 2). quality 0 = vacant.
+    pub pc_personal_staff: [crate::staff::PersonalStaff; crate::staff::NUM_PERSONAL_ROLES],
+    // ── Phase B: academy arc (optional U21 start) ────────────────────────────
+    /// True while the PC is in the club's academy (U21), pre-first-team debut.
+    pub pc_in_academy: bool,
+    /// Academy (U21) matches played — basis for the breakthrough average.
+    pub pc_academy_matches: u32,
+    /// Sum of (output − 50) over academy matches; proxy for accumulated
+    /// performance + media hype around the prospect.
+    pub pc_academy_hype: i32,
     /// Current season number (starts at 1).
     pub season_number: u32,
     /// Current round within the season (0-indexed, 0..ROUNDS_PER_SEASON).
@@ -181,6 +197,15 @@ pub struct WorldState {
     pub pc_power_ladder: u8,
     /// Total career savings in thousands (wages minus notional spend).
     pub pc_savings: i64,
+    // ── PA2 M1.5 — manager relationship ──────────────────────────────────────
+    /// Manager's professional trust in the PC 0–100 (50 = neutral): performance,
+    /// training attitude, experience. Path-dependent — drifts per round; the base
+    /// is recomputed by the TUI (via goat-world's derived manager profile) on club
+    /// arrival and pushed in with `SetManagerRelation`.
+    pub pc_manager_trust: i32,
+    /// Manager's personal favor toward the PC 0–100 (50 = neutral): politics/bias,
+    /// independent of performance (nationality, marketability, lifestyle clash...).
+    pub pc_manager_favor: i32,
     // ── Phase 10 — economy (TASK-10B.1) ──────────────────────────────────────
     /// Capital currently tied up in the player's business/investments (thousands).
     pub pc_business_value: i64,
@@ -254,6 +279,15 @@ pub struct WorldState {
     /// "generated but consistent": regenerated from `world_seed` + `season_number` +
     /// `pc_div_idx`/`pc_club_idx` on load, never serialized).
     pub pc_season_fixtures: Vec<goat_calendar::Fixture>,
+    // ── PA2 M3 — orbit individual residue ────────────────────────────────────
+    /// Append-only log of individual NPC stats from deep-simmed PC matches,
+    /// replayed into the population (career goals/apps + form) on every
+    /// rebuild. Persisted in the save (v12+).
+    pub orbit_records: Vec<OrbitMatchRecord>,
+    // ── PA2 M4 — substitutions ───────────────────────────────────────────────
+    /// Week (epoch_weeks) the PC's injury last ran out. Drives the post-injury
+    /// cameo rule: just back and not starting → a few closing minutes.
+    pub pc_injury_return_week: Option<u32>,
 }
 
 /// Rolling match-points form window length (Design round 5, Slice 7-8 §7.1) — `goat-core`
@@ -293,6 +327,33 @@ pub struct PeerState {
     pub titles: u32,
 }
 
+// ── PA2 M3 — orbit individual residue ─────────────────────────────────────────
+
+/// One NPC's individual line in one deep-simmed PC match. An appearance is one
+/// credit line (starters only — no substitutions until M4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NpcMatchCredit {
+    /// Population index (stable per world_seed across genesis + season replay).
+    pub pop_idx: u32,
+    pub goals: u8,
+    pub assists: u8,
+    /// His club's result from his side: 1 win, 0 draw, -1 loss (feeds form).
+    pub result: i8,
+}
+
+/// The individual residue of one deep-simmed PC match: every starter of both
+/// squads gets one credit. Path-dependent (the match RNG chose the scorers), so
+/// these records are persisted in the save and replayed into the population on
+/// every rebuild — everything NOT touched by a PC match stays purely derived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrbitMatchRecord {
+    pub season: u32,
+    pub round: u32,
+    /// Division the fixture belonged to (PC may change divisions between seasons).
+    pub div: u8,
+    pub credits: Vec<NpcMatchCredit>,
+}
+
 impl WorldState {
     pub fn new() -> Self {
         Self {
@@ -308,6 +369,13 @@ impl WorldState {
             pc_club_idx: 0,
             pc_div_idx: 0,
             pc_facilities_mult: Fixed::ONE,
+            pc_staff_mods: crate::staff::StaffMods::NEUTRAL,
+            pc_club_staff_mods: crate::staff::StaffMods::NEUTRAL,
+            pc_personal_staff: [crate::staff::PersonalStaff::default();
+                crate::staff::NUM_PERSONAL_ROLES],
+            pc_in_academy: false,
+            pc_academy_matches: 0,
+            pc_academy_hype: 0,
             season_number: 0,
             season_round: 0,
             pc_form: Fixed::from_int(50),
@@ -357,6 +425,8 @@ impl WorldState {
             pc_wage_annual: 20, // £20k/yr at start
             pc_power_ladder: 0,
             pc_savings: 0,
+            pc_manager_trust: 50,
+            pc_manager_favor: 50,
             pc_business_value: 0,
             pc_bankrupt: false,
             pc_dev_invest_level: 0,
@@ -380,6 +450,8 @@ impl WorldState {
             pc_nation_membership: Vec::new(),
             last_week_flashpoints: Vec::new(),
             pc_season_fixtures: Vec::new(),
+            orbit_records: Vec::new(),
+            pc_injury_return_week: None,
         }
     }
 
@@ -532,10 +604,19 @@ pub enum Intent {
         new_length: u32,
         new_club_name: String,
         facilities_mult: Fixed,
+        staff_mods: crate::staff::StaffMods,
         fee_bonus: i64, // fraction of fee paid to player (signing bonus)
     },
     /// Collect end-of-season wage into savings.
     CollectWage,
+
+    // ── PA2 M1.5 intents ──────────────────────────────────────────────────────
+    /// Hard-set manager relation (clamped 0–100). Sent by the TUI on club arrival
+    /// (new game / transfer) with the base derived from the club's manager profile;
+    /// core stays headless and never derives manager data itself.
+    SetManagerRelation { trust: i32, favor: i32 },
+    /// Apply signed deltas to manager trust/favor (clamped 0–100).
+    ApplyManagerRelation { trust_delta: i32, favor_delta: i32 },
 
     // ── Phase 9 intents ───────────────────────────────────────────────────────
     /// Seed the peer cohort at career start.
@@ -634,6 +715,7 @@ pub enum Intent {
         pc_club_idx: u16,
         pc_div_idx: u8,
         facilities_mult: Fixed,
+        staff_mods: crate::staff::StaffMods,
         /// Flat table raw data for the PC's division (initialised to all zeros).
         initial_table: Box<[u32; 100]>,
     },
@@ -685,6 +767,10 @@ pub enum Intent {
         /// session opens until that fixture is played.
         week_ends: bool,
     },
+
+    /// Record the individual NPC residue of one deep-simmed PC match (PA2 M3).
+    /// Append-only; replayed into the population on rebuild.
+    RecordOrbitMatch { record: OrbitMatchRecord },
 }
 
 /// Advance the simulation by one intent.
@@ -700,13 +786,12 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             view.age_weeks = START_AGE_WEEKS;
             view.energy = ENERGY_START;
             view.injury_weeks = 0;
-            let club = choices.club;
             let nationality = choices.nationality;
             // PrimaryPosition as u8 (0..7) — widened from the old 3-way Position (0..2).
             let position = choices.primary_position as u8;
             let id = state.players.push(view);
             state.pc_player_id = Some(id);
-            state.pc_club = club;
+            state.pc_club = choices.club.clone();
             state.pc_nationality = nationality;
             state.pc_position = position;
             state.last_week_events.clear();
@@ -892,6 +977,9 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state.pc_season_transfer_requests += 1;
             // Each rung burns Character rep (tightens officiating).
             state.pc_discipline_rep = (state.pc_discipline_rep + 8).min(100);
+            // The manager takes agitation personally (PA2 M1.5).
+            state.pc_manager_trust = (state.pc_manager_trust - 5).max(0);
+            state.pc_manager_favor = (state.pc_manager_favor - 3).max(0);
             state
         }
 
@@ -902,12 +990,15 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             new_length,
             new_club_name,
             facilities_mult,
+            staff_mods,
             fee_bonus,
         } => {
             state.pc_club_idx = to_club_idx;
             state.pc_div_idx = to_div_idx;
             state.pc_club = new_club_name;
             state.pc_facilities_mult = facilities_mult;
+            state.pc_staff_mods = staff_mods;
+            state.pc_club_staff_mods = staff_mods;
             state.pc_contract_seasons_left = new_length;
             state.pc_wage_annual = new_wage;
             state.pc_power_ladder = 0;
@@ -920,9 +1011,26 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
 
         Intent::CollectWage => {
             state.pc_savings += state.pc_wage_annual;
+            state.pc_savings -= crate::staff::personal_staff_wages(&state.pc_personal_staff);
             if state.pc_contract_seasons_left > 0 {
                 state.pc_contract_seasons_left -= 1;
             }
+            state
+        }
+
+        // ── PA2 M1.5 handlers ──────────────────────────────────────────────────
+        Intent::SetManagerRelation { trust, favor } => {
+            state.pc_manager_trust = trust.clamp(0, 100);
+            state.pc_manager_favor = favor.clamp(0, 100);
+            state
+        }
+
+        Intent::ApplyManagerRelation {
+            trust_delta,
+            favor_delta,
+        } => {
+            state.pc_manager_trust = (state.pc_manager_trust + trust_delta).clamp(0, 100);
+            state.pc_manager_favor = (state.pc_manager_favor + favor_delta).clamp(0, 100);
             state
         }
 
@@ -1161,12 +1269,15 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             pc_club_idx,
             pc_div_idx,
             facilities_mult,
+            staff_mods,
             initial_table,
         } => {
             state.world_seed = world_seed;
             state.pc_club_idx = pc_club_idx;
             state.pc_div_idx = pc_div_idx;
             state.pc_facilities_mult = facilities_mult;
+            state.pc_staff_mods = staff_mods;
+            state.pc_club_staff_mods = staff_mods;
             state.table_raw = *initial_table;
             state
         }
@@ -1346,6 +1457,11 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state.season_round += 1;
             state
         }
+
+        Intent::RecordOrbitMatch { record } => {
+            state.orbit_records.push(record);
+            state
+        }
     }
 }
 
@@ -1439,6 +1555,7 @@ fn tick_one_week(mut state: WorldState, rng: &mut impl RngSource) -> WorldState 
 
     // Snapshot current attrs to compute growth delta for TUI display.
     let before: [Fixed; NUM_ATTRS] = core::array::from_fn(|a| state.players.get_current(pc_id, a));
+    let injury_before = state.players.get_injury_weeks(pc_id);
 
     // Lifestyle modifier: Professional +10% growth; Flashy −10%.
     let lifestyle_mult = match state.pc_lifestyle {
@@ -1449,7 +1566,10 @@ fn tick_one_week(mut state: WorldState, rng: &mut impl RngSource) -> WorldState 
     // Money buys a development edge — but growth still clamps to potential (§2.4), and
     // level 0 is ×1.0 so the no-spend path is byte-identical to existing goldens.
     let dev_mult = crate::tuning::DEV_INVEST_MULT[(state.pc_dev_invest_level as usize).min(3)];
-    let effective_mult = state.pc_facilities_mult * lifestyle_mult * dev_mult;
+    let effective_mult = state.pc_facilities_mult
+        * lifestyle_mult
+        * dev_mult
+        * goat_fixed::Fixed::raw(state.pc_staff_mods.growth_pct);
 
     let events = advance_week(
         &mut state.players,
@@ -1457,8 +1577,15 @@ fn tick_one_week(mut state: WorldState, rng: &mut impl RngSource) -> WorldState 
         &state.pc_routine,
         effective_mult,
         state.pc_lifestyle,
+        state.pc_staff_mods.injury_duration_pct,
         rng,
     );
+
+    // PA2 M4: mark the week an injury ran out — the manager may ease him back
+    // with a late cameo instead of a full start.
+    if injury_before > 0 && state.players.get_injury_weeks(pc_id) == 0 {
+        state.pc_injury_return_week = Some(state.pc_epoch_day / 7);
+    }
 
     // Record per-attribute delta.
     state.last_week_growth =

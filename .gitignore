@@ -18,3 +18,5 @@ web/pkg-node/
 **/build.log
 **/build2.log
 /spikes/005-match-2d/pitch-wasm.js
+/diary/
+/logs/

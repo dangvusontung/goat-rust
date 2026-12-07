@@ -16,6 +16,7 @@ use goat_core::{
     positions::PrimaryPosition,
     roles::{RoleId, NUM_ROLES},
     state::{reduce, Intent, PeerState, WorldState},
+    tactical::TacticalProfile,
     week::{Intensity, Routine},
 };
 use goat_fixed::Fixed;
@@ -59,6 +60,12 @@ static BEAT_LIB: Mutex<Option<BeatLibrary>> = Mutex::new(None);
 /// (e.g. loading a different save) — no `WorldGenesis` is ever persisted, it is always
 /// rebuilt from the seed, same "seed is the universe" pattern the crate uses elsewhere.
 static WORLD_CACHE: Mutex<Option<(u64, Arc<WorldGenesis>)>> = Mutex::new(None);
+
+/// `MatchSetup.opp_name` is `&'static str`, but generated club names are owned
+/// `String`s. Leak one copy per match — bounded by matches played.
+fn static_str(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
 
 /// Get (building + caching if needed) the `WorldGenesis` for `world_seed`.
 fn get_world(world_seed: u64) -> Arc<WorldGenesis> {
@@ -680,8 +687,12 @@ fn beat_to_dto(
         goals_for: ms.goals_for,
         goals_against: ms.goals_against,
         stamina: ms.stamina.to_int(),
-        beat_number: ms.beat_idx as u32 + 1,
-        total_beats: ms.beats.len() as u32,
+        // Match Flow engine: no fixed beat list — moments-so-far stands in for
+        // progress, and total is an ESTIMATE (moments so far + expected
+        // remaining ~5-minute flow ticks to 90'), since the flow's beat count
+        // is dynamic by design.
+        beat_number: ms.moments.len() as u32 + 1,
+        total_beats: ms.moments.len() as u32 + ((90 - ms.minute.min(90)) / 5).max(1),
         opp_name: opp_name.to_string(),
     }
 }
@@ -775,6 +786,7 @@ pub fn new_game(
             pc_club_idx: club_id as u16,
             pc_div_idx: div_idx as u8,
             facilities_mult: club.facilities_mult(),
+            staff_mods: goat_world::staff::club_staff_mods(club.strength),
             initial_table: Box::new([0u32; 100]),
         },
         &mut GoatRng::new(0),
@@ -1343,9 +1355,9 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
                         .default_role(),
                     player_attrs: view.current,
                     player_familiarity: view.familiarity,
-                    own_strength: own_str,
-                    opp_strength: opp.strength,
-                    opp_name: opp.name.clone(),
+                    own_profile: TacticalProfile::derive(own_str, pc_club_id as u32, world_seed),
+                    opp_profile: TacticalProfile::derive(opp.strength, opp_id as u32, world_seed),
+                    opp_name: static_str(opp.name.clone()),
                     form: state.pc_form,
                     player_aggression: view.current[goat_core::attrs::AttrId::Aggression as usize]
                         .to_int()
@@ -1353,6 +1365,20 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
                     ref_personality,
                     dirty_rep: state.pc_discipline_rep,
                     player_traits: PlayerTraits::default(),
+                    staff_mods: goat_world::staff::club_staff_mods(own_str),
+                    // Static-profile path: synthetic sheets until the client
+                    // milestone wires real squads (CLIENT-IMPL).
+                    own_squad: goat_match::squad::SquadSheet::stub(
+                        own_str,
+                        match_seed ^ 0x5A06_0001,
+                        (4, 3, 3),
+                    ),
+                    opp_squad: goat_match::squad::SquadSheet::stub(
+                        opp.strength,
+                        match_seed ^ 0x5A06_0002,
+                        (4, 3, 3),
+                    ),
+                    sub_context: None,
                 };
 
                 let result = auto_play_match(
@@ -2020,6 +2046,7 @@ pub fn accept_transfer(club_id: u32, wage: i64, length: u32) -> GoatGameState {
             new_length: length,
             new_club_name: club.name.clone(),
             facilities_mult: club.facilities_mult(),
+            staff_mods: goat_world::staff::club_staff_mods(club.strength),
             fee_bonus,
         },
         &mut GoatRng::new(0),
@@ -2193,9 +2220,9 @@ pub fn start_interactive_match() -> Option<ActiveBeatDto> {
                 .default_role(),
             player_attrs: view.current,
             player_familiarity: view.familiarity,
-            own_strength: own_str,
-            opp_strength: opp.strength,
-            opp_name: opp.name.clone(),
+            own_profile: TacticalProfile::derive(own_str, pc_club_id as u32, world_seed),
+            opp_profile: TacticalProfile::derive(opp.strength, opp_id as u32, world_seed),
+            opp_name: static_str(opp.name.clone()),
             form: s.pc_form,
             player_aggression: view.current[goat_core::attrs::AttrId::Aggression as usize]
                 .to_int()
@@ -2203,6 +2230,18 @@ pub fn start_interactive_match() -> Option<ActiveBeatDto> {
             ref_personality,
             dirty_rep: s.pc_discipline_rep,
             player_traits: PlayerTraits::default(),
+            staff_mods: goat_world::staff::club_staff_mods(own_str),
+            own_squad: goat_match::squad::SquadSheet::stub(
+                own_str,
+                match_seed ^ 0x5A06_0001,
+                (4, 3, 3),
+            ),
+            opp_squad: goat_match::squad::SquadSheet::stub(
+                opp.strength,
+                match_seed ^ 0x5A06_0002,
+                (4, 3, 3),
+            ),
+            sub_context: None,
         };
 
         let ms = start_match(

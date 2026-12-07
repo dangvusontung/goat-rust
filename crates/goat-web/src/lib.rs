@@ -405,8 +405,10 @@ fn beat_to_dto(
     BeatDto {
         setup: beat.setup.clone(),
         minute: ms.current_minute(),
-        beat_number: ms.beat_idx + 1,
-        total_beats: ms.beats.len(),
+        // Match Flow engine: dynamic beat count — moments-so-far + estimated
+        // remaining ~5-minute flow ticks (mirrors the bridge's DTO mapping).
+        beat_number: ms.moments.len() + 1,
+        total_beats: ms.moments.len() + ((90 - ms.minute.min(90)) / 5).max(1) as usize,
         opp_name: opp_name.to_string(),
         player_output: ms.player_output,
         goals_for: ms.goals_for,
@@ -437,15 +439,27 @@ fn build_match_setup(
         let mut rp_rng = GoatRng::new(match_seed ^ 0xBADCAFE);
         RefPersonality::from_rng(&mut rp_rng)
     };
+    // `MatchSetup.opp_name` is `&'static str`; the demo leaks one copy per
+    // match (bounded, WASM session-scoped).
+    let opp_name: &'static str = Box::leak(opp_name.to_string().into_boxed_str());
+    let pc_club_id = s.pc_club_idx as u32;
     MatchSetup {
         player_role: PrimaryPosition::from_u8(s.pc_position)
             .unwrap_or(PrimaryPosition::ST)
             .default_role(),
         player_attrs: view.current,
         player_familiarity: view.familiarity,
-        own_strength,
-        opp_strength,
-        opp_name: opp_name.to_string(),
+        own_profile: goat_core::tactical::TacticalProfile::derive(
+            own_strength,
+            pc_club_id,
+            s.world_seed,
+        ),
+        opp_profile: goat_core::tactical::TacticalProfile::derive(
+            opp_strength,
+            0x0FF,
+            s.world_seed,
+        ),
+        opp_name,
         form: s.pc_form,
         player_aggression: view.current[AttrId::Aggression as usize]
             .to_int()
@@ -453,6 +467,18 @@ fn build_match_setup(
         ref_personality,
         dirty_rep: s.pc_discipline_rep,
         player_traits: get_traits(),
+        staff_mods: goat_world::staff::club_staff_mods(own_strength),
+        own_squad: goat_match::squad::SquadSheet::stub(
+            own_strength,
+            match_seed ^ 0x5A06_0001,
+            (4, 3, 3),
+        ),
+        opp_squad: goat_match::squad::SquadSheet::stub(
+            opp_strength,
+            match_seed ^ 0x5A06_0002,
+            (4, 3, 3),
+        ),
+        sub_context: None,
     }
 }
 
@@ -683,6 +709,7 @@ pub fn new_game(
             pc_club_idx: club_id as u16,
             pc_div_idx: div_idx as u8,
             facilities_mult: club.facilities_mult(),
+            staff_mods: goat_world::staff::club_staff_mods(club.strength),
             initial_table: Box::new([0u32; 100]),
         },
         &mut GoatRng::new(0),

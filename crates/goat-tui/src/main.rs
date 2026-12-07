@@ -76,10 +76,32 @@ mod national_dispatch;
 use national_dispatch::{QualifyingCampaign, TournamentKind, TournamentPhase, TournamentRun};
 
 const SAVE_DIR: &str = "saves";
+const BEATS_JSON: &str = include_str!("../../../beats.json");
 const NUM_SLOTS: u8 = 9;
 
 mod career_trial;
 mod match_trial;
+
+/// `MatchSetup::opp_name` is `&'static str`, but generated club names are
+/// owned `String`s. Leak one copy per match — bounded by matches played in a
+/// session, so the cost is a few KB over a whole career.
+fn static_name(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+/// Position-family encoding (0=Defender, 1=Midfielder, 2=Forward) for the
+/// population/selection columns, from the persisted `PrimaryPosition as u8`.
+fn pc_position_family(pc_position: u8) -> u8 {
+    use goat_core::roles::PositionFamily;
+    match PrimaryPosition::from_u8(pc_position)
+        .unwrap_or(PrimaryPosition::ST)
+        .family()
+    {
+        PositionFamily::Defender => 0,
+        PositionFamily::Midfielder => 1,
+        PositionFamily::Forward => 2,
+    }
+}
 
 fn main() {
     // RAM-only trials must exit before opening the career save directory.
@@ -105,6 +127,16 @@ fn main() {
 
     std::fs::create_dir_all(SAVE_DIR).ok();
 
+    let beats_json =
+        std::fs::read_to_string("beats.json").unwrap_or_else(|_| BEATS_JSON.to_string());
+    let beat_lib = match BeatLibrary::load(&beats_json) {
+        Ok(lib) => lib,
+        Err(e) => {
+            eprintln!("Failed to load beat library: {e}");
+            std::process::exit(1);
+        }
+    };
+
     writeln!(out, "\n╔══════════════════════════════════════════════╗").unwrap();
     writeln!(out, "║         BECOME THE GOAT — v0.3 (TUI)        ║").unwrap();
     writeln!(out, "╚══════════════════════════════════════════════╝\n").unwrap();
@@ -117,7 +149,7 @@ fn main() {
         match lines.next() {
             Some(Ok(l)) => match l.trim().to_ascii_uppercase().as_str() {
                 "Q" | "QUIT" => break,
-                "N" | "NEW" => run_new_game(&mut lines, &mut out),
+                "N" | "NEW" => run_new_game(&mut lines, &mut out, &beat_lib),
                 "L" | "LOAD" => {
                     let slots = list_slots(SAVE_DIR, NUM_SLOTS);
                     render_slot_picker(&mut out, &slots);
@@ -157,6 +189,7 @@ fn main() {
                                             &mut lines,
                                             &mut out,
                                             state,
+                                            &beat_lib,
                                             PlayerTraits::default(),
                                             world,
                                         );
@@ -178,7 +211,11 @@ fn main() {
 
 // ── New game flow ─────────────────────────────────────────────────────────────
 
-fn run_new_game(lines: &mut impl Iterator<Item = io::Result<String>>, out: &mut impl Write) {
+fn run_new_game(
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+    out: &mut impl Write,
+    beat_lib: &BeatLibrary,
+) {
     writeln!(out, "\n--- CREATE YOUR PLAYER ---").unwrap();
     let name = {
         let s = prompt_or_exit(lines, out, "Player name");
@@ -286,6 +323,22 @@ fn run_new_game(lines: &mut impl Iterator<Item = io::Result<String>>, out: &mut 
     };
     let club_id = div_club_ids[club_pos];
 
+    // Phase B: optional academy (U21) start — default is a straight first-team
+    // debut (design B.3).
+    writeln!(
+        out,
+        "\nStart in {}'s academy (U21)? Break through to the first team by performing. [y/N]",
+        world.clubs[club_id].name
+    )
+    .unwrap();
+    let academy = matches!(
+        prompt_or_exit(lines, out, ">")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "y" | "yes"
+    );
+
     let nationality = world.nation_name(world.clubs[club_id].nation).to_string();
     let club_name = world.clubs[club_id].name.clone();
     let choices = CreationChoices {
@@ -336,13 +389,48 @@ fn run_new_game(lines: &mut impl Iterator<Item = io::Result<String>>, out: &mut 
                             pc_club_idx: club_id as u16,
                             pc_div_idx: div_idx as u8,
                             facilities_mult: world.clubs[club_id].facilities_mult(),
+                            staff_mods: goat_world::staff::club_staff_mods(
+                                world.clubs[club_id].strength,
+                            ),
                             initial_table: Box::new([0u32; 100]),
                         },
                         &mut GoatRng::new(0),
                     );
+                    state.pc_in_academy = academy;
+
+                    // PA2 M1.5: derive the club's manager and set the
+                    // trust/favor baseline for the PC's arrival.
+                    {
+                        let mgr = goat_world::manager::manager_for_club(
+                            seed,
+                            club_id,
+                            world.clubs[club_id].nation as u8,
+                        );
+                        let pc_age = state
+                            .players
+                            .snapshot(state.pc_player_id.unwrap())
+                            .age_weeks
+                            / 52;
+                        let (trust, favor) =
+                            manager_relation_base(&mgr, &state, &nationality, pc_age);
+                        state = reduce(
+                            state,
+                            Intent::SetManagerRelation { trust, favor },
+                            &mut GoatRng::new(0),
+                        );
+                        writeln!(
+                            out,
+                            "  Manager: {} ({}) — trust {}, favor {}",
+                            mgr.name,
+                            mgr.personality.name(),
+                            state.pc_manager_trust,
+                            state.pc_manager_favor
+                        )
+                        .unwrap();
+                    }
 
                     // Seed peer cohort (Phase 9).
-                    let peers = build_peer_cohort(effective_seed, &nationality);
+                    let peers = build_peer_cohort(effective_seed, &world, div_idx);
                     state = reduce(state, Intent::InitPeers { peers }, &mut GoatRng::new(0));
 
                     // Roll hidden trait ceilings from creation seed (§A.3 aptitude).
@@ -368,7 +456,7 @@ fn run_new_game(lines: &mut impl Iterator<Item = io::Result<String>>, out: &mut 
                     // (renderer layer) exactly once at new-game — never inside the
                     // core (§9 determinism). Persisted in the save (v19+).
                     state.career_base_year = current_year();
-                    run_game_loop(lines, out, state, pc_traits, world);
+                    run_game_loop(lines, out, state, beat_lib, pc_traits, world);
                     return;
                 }
                 "R" | "REROLL" | "RE-ROLL" => {
@@ -457,15 +545,24 @@ fn run_friendly(
         let mut rp_rng = GoatRng::new(match_seed ^ 0xBADCAFE);
         RefPersonality::from_rng(&mut rp_rng)
     };
+    let own_str = world.clubs[pc_club_id].strength;
     let make_setup = |view: &goat_core::player::PlayerView| MatchSetup {
         player_role: PrimaryPosition::from_u8(state.pc_position)
             .unwrap_or(PrimaryPosition::ST)
             .default_role(),
         player_attrs: view.current,
         player_familiarity: view.familiarity,
-        own_strength: world.clubs[pc_club_id].strength,
-        opp_strength: opp.strength,
-        opp_name: opp.name.clone(),
+        own_profile: goat_core::tactical::TacticalProfile::derive(
+            own_str,
+            pc_club_id as u32,
+            state.world_seed,
+        ),
+        opp_profile: goat_core::tactical::TacticalProfile::derive(
+            opp.strength,
+            opp_id as u32,
+            state.world_seed,
+        ),
+        opp_name: static_name(&opp.name),
         form: state.pc_form,
         player_aggression: view.current[goat_core::attrs::AttrId::Aggression as usize]
             .to_int()
@@ -473,6 +570,19 @@ fn run_friendly(
         ref_personality,
         dirty_rep: state.pc_discipline_rep,
         player_traits: pc_traits,
+        staff_mods: state.pc_staff_mods,
+        // Friendlies: synthetic sheets (no real-squad stakes in pre-season).
+        own_squad: goat_match::squad::SquadSheet::stub(
+            own_str,
+            match_seed ^ 0x5A06_0001,
+            (4, 3, 3),
+        ),
+        opp_squad: goat_match::squad::SquadSheet::stub(
+            opp.strength,
+            match_seed ^ 0x5A06_0002,
+            (4, 3, 3),
+        ),
+        sub_context: None,
     };
 
     let result = if play_interactive {
@@ -584,10 +694,10 @@ fn run_game_loop(
     lines: &mut impl Iterator<Item = io::Result<String>>,
     out: &mut impl Write,
     mut state: WorldState,
+    beat_lib: &BeatLibrary,
     pc_traits: PlayerTraits,
     mut world: WorldGenesis,
 ) {
-    let beat_lib = &BeatLibrary::live(goat_match::sim::Temperament::from_seed(state.world_seed));
     // Season number for which the season-end pipeline (wage collection, awards,
     // legacy accrual, peer batch-tick, transfer window, contract renewal, retirement
     // suggestion) has already run. The end-of-season gate below re-enters every loop
@@ -684,7 +794,7 @@ fn run_game_loop(
                 // Phase 8: transfer window and contract renewal.
                 state = run_transfer_window(lines, out, state, &view, &world);
                 if state.pc_contract_seasons_left == 0 {
-                    state = run_contract_negotiation(lines, out, state);
+                    state = run_contract_negotiation(lines, out, state, &view);
                 }
 
                 // Phase 10: auto-retirement suggestion.
@@ -877,7 +987,7 @@ fn run_game_loop(
             .unwrap();
             writeln!(
                 out,
-                "  [T] Table  [G] Legacy  [U] World  [V] Sheet  [Z] Save  [Q] Quit"
+                "  [T] Table  [G] Legacy  [U] World  [V] Sheet  [H] Staff  [Z] Save  [Q] Quit"
             )
             .unwrap();
         } else {
@@ -1147,6 +1257,7 @@ fn run_game_loop(
                 }
                 "T" if has_season => render_table(out, &state, &world),
                 "U" => render_world_screen(out, &state, &world),
+                "H" => state = run_staff_menu(lines, out, state),
                 "G" if has_season => {
                     let ev = build_legacy_evidence(&state);
                     render_legacy_screen(out, &ev, &state);
@@ -1292,6 +1403,19 @@ fn run_next_round(
         );
     }
 
+    // Phase B: academy (U21) weeks replace the league fixture until promotion.
+    if state.pc_in_academy {
+        return run_academy_round(
+            lines,
+            out,
+            state,
+            play_interactive,
+            beat_lib,
+            pc_traits,
+            world,
+        );
+    }
+
     // Find PC's fixture this round.
     let pc_fixture = fixture_for_round(world_seed, season, div_idx, &div_clubs, pc_club_id, round);
 
@@ -1307,10 +1431,206 @@ fn run_next_round(
                 let match_seed = world_seed ^ ((season as u64) << 32) ^ (round as u64) ^ 0xc0ffee;
                 let mut match_rng = GoatRng::new(match_seed);
 
+                // PA2 M1: profiles from the real squads, not the static club scalar.
+                // Rebuild the population pantheon-style (genesis + replay completed
+                // seasons) WITH the orbit residue replayed (PA2 M3: real NPC career
+                // stats + form).
+                let elapsed_weeks = state.pc_epoch_day / 7;
+                let pop =
+                    goat_world::orbit::rebuild_population(world_seed, season, &state.orbit_records);
+
+                // PA2 M1.5: the club's manager (seed-derived) picks a formation by
+                // club style and a lineup by the multi-factor selection score — the
+                // PC can be benched for the whole match. The opponent stays simple
+                // top-11 OVR (locked).
+                let mgr = goat_world::manager::manager_for_club(
+                    world_seed,
+                    pc_club_id,
+                    world.clubs[pc_club_id].nation as u8,
+                );
+                let mgr_nat = mgr_nation_name(world, &mgr);
+                let slots =
+                    goat_core::tactical::TacticalProfile::derive(50, pc_club_id as u32, world_seed)
+                        .formation_slots();
+                let week_seed = match_seed ^ 0x5E1E_C710_A11C_E701u64;
+                let pc_role = PrimaryPosition::from_u8(state.pc_position)
+                    .unwrap_or(PrimaryPosition::ST)
+                    .default_role();
+                let pc_fam = view.familiarity[pc_role as usize];
+                let pc_family = pc_position_family(state.pc_position);
+                let sel_input = goat_world::population::PcSelectionInput {
+                    position: pc_family,
+                    role_rating: role_rating(&view.current, pc_role, pc_fam).to_int(),
+                    familiarity_tier: pc_fam as u8,
+                    form: state.pc_form.to_int(),
+                    trust: state.pc_manager_trust,
+                    favor: state.pc_manager_favor,
+                    academy_hype: state.pc_academy_hype,
+                    first_season_at_club: state.pc_seasons_played == 0,
+                    wage_annual: state.pc_wage_annual,
+                    club_strength: own_str,
+                    fan_rep: state.pc_club_fan_rep,
+                    marketability: state.pc_marketability,
+                    power_ladder: state.pc_power_ladder,
+                    energy: view.energy.to_int().clamp(0, 100),
+                    unavailable: view.injury_weeks > 0,
+                };
+                let pc_group_slots = [slots.0, slots.1, slots.2][(pc_family as usize).min(2)];
+                let pc_starts = pop.select_pc(
+                    pc_club_id,
+                    elapsed_weeks,
+                    pc_group_slots,
+                    &sel_input,
+                    week_seed,
+                ) == goat_world::population::SelectionOutcome::Starts;
+
+                // Own profile is formation-aware; a starting PC holds one slot in his
+                // position group, so his real attrs lift his team's profile (M1).
+                let own_profile = pop
+                    .squad_avg_attrs_formation(
+                        pc_club_id,
+                        elapsed_weeks,
+                        world,
+                        slots,
+                        if pc_starts {
+                            Some((pc_family, &view.current))
+                        } else {
+                            None
+                        },
+                    )
+                    .map(|avg| {
+                        goat_core::tactical::TacticalProfile::from_squad(
+                            &avg,
+                            pc_club_id as u32,
+                            world_seed,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        goat_core::tactical::TacticalProfile::derive(
+                            own_str,
+                            pc_club_id as u32,
+                            world_seed,
+                        )
+                    });
+                let opp_profile = pop
+                    .squad_avg_attrs(opp_id, elapsed_weeks, world, None)
+                    .map(|avg| {
+                        goat_core::tactical::TacticalProfile::from_squad(
+                            &avg,
+                            opp_id as u32,
+                            world_seed,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        goat_core::tactical::TacticalProfile::derive(
+                            opp.strength,
+                            opp_id as u32,
+                            world_seed,
+                        )
+                    });
+
+                // PA2 M2: the 22 real individuals on the pitch — names + full
+                // attribute sets for contest matchups (A.5) and real-name
+                // commentary. Own sheet = the M1.5 formation lineup (PC flagged
+                // when he starts); opp sheet = top-11 OVR (locked simple).
+                let npc_slots = if pc_starts {
+                    let mut s = slots;
+                    match pc_family {
+                        0 => s.0 = s.0.saturating_sub(1),
+                        1 => s.1 = s.1.saturating_sub(1),
+                        _ => s.2 = s.2.saturating_sub(1),
+                    }
+                    s
+                } else {
+                    slots
+                };
+                let build_sheet = |lineup: &[usize],
+                                   bench: &[usize],
+                                   pc: Option<&goat_core::player::PlayerView>|
+                 -> goat_match::squad::SquadSheet {
+                    let to_player = |idx: usize| {
+                        pop.promote(
+                            idx,
+                            elapsed_weeks,
+                            goat_world::history::name_from_seed(pop.seed[idx]),
+                            world,
+                        )
+                        .map(|v| goat_match::squad::SquadPlayer {
+                            name: v.name.clone(),
+                            position: pop.position[idx],
+                            attrs: v.current,
+                            is_pc: false,
+                            id: Some(idx as u32),
+                            form: pop.form[idx] as i32,
+                        })
+                    };
+                    let mut players: Vec<_> = lineup.iter().filter_map(|&i| to_player(i)).collect();
+                    if let Some(v) = pc {
+                        players.push(goat_match::squad::SquadPlayer {
+                            name: v.name.clone(),
+                            position: pc_family,
+                            attrs: v.current,
+                            is_pc: true,
+                            id: None,
+                            form: state.pc_form.to_int(),
+                        });
+                    }
+                    // Opposition bench (M4 follow-up): the next-best OVR names at
+                    // the club, there for the chasing-game substitution rule. The
+                    // PC's own team needs no bench — HE is the substitute.
+                    let bench = bench.iter().filter_map(|&i| to_player(i)).collect();
+                    goat_match::squad::SquadSheet { players, bench }
+                };
+                let own_lineup = pop.lineup_indices_formation(pc_club_id, elapsed_weeks, npc_slots);
+                let own_squad =
+                    build_sheet(&own_lineup, &[], if pc_starts { Some(&view) } else { None });
+                let opp_indices = pop.lineup_indices(opp_id, elapsed_weeks, 16);
+                let opp_lineup = &opp_indices[..opp_indices.len().min(11)];
+                let opp_squad = build_sheet(opp_lineup, &opp_indices[opp_lineup.len()..], None);
+
                 // Ref personality: seeded from match seed (deterministic, not consuming match RNG).
                 let ref_personality = {
                     let mut rp_rng = GoatRng::new(match_seed ^ 0xBADCAFE);
                     RefPersonality::from_rng(&mut rp_rng)
+                };
+
+                // PA2 M4: benched or starting, the week now runs through the real
+                // engine — a benched PC watches (interactive: commentary only) and
+                // can be subbed on. The manager's sub decisions ride a side-stream
+                // RNG (never the match RNG).
+                if pc_starts {
+                    writeln!(
+                        out,
+                        "  {} ({}) picks you in a {}-{}-{}. (trust {}, favor {})",
+                        mgr.name,
+                        mgr.personality.name(),
+                        slots.0,
+                        slots.1,
+                        slots.2,
+                        state.pc_manager_trust,
+                        state.pc_manager_favor
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "  {} ({}) names the XI — you're on the BENCH. (trust {}, favor {})",
+                        mgr.name,
+                        mgr.personality.name(),
+                        state.pc_manager_trust,
+                        state.pc_manager_favor
+                    )
+                    .unwrap();
+                }
+                let returning_from_injury = state
+                    .pc_injury_return_week
+                    .is_some_and(|w| (state.pc_epoch_day / 7).saturating_sub(w) <= 1);
+                let sub_context = goat_match::sim::SubContext {
+                    seed: match_seed ^ 0x5DB5_5EED_5EED_5EED,
+                    pc_starts_on_bench: !pc_starts,
+                    manager_trust: state.pc_manager_trust,
+                    manager_patience: mgr.personality.patience(),
+                    pc_returning_from_injury: returning_from_injury && !pc_starts,
                 };
 
                 let make_setup = |view: &goat_core::player::PlayerView| MatchSetup {
@@ -1319,9 +1639,9 @@ fn run_next_round(
                         .default_role(),
                     player_attrs: view.current,
                     player_familiarity: view.familiarity,
-                    own_strength: own_str,
-                    opp_strength: opp.strength,
-                    opp_name: opp.name.clone(),
+                    own_profile,
+                    opp_profile,
+                    opp_name: static_name(&opp.name),
                     form: state.pc_form,
                     player_aggression: view.current[goat_core::attrs::AttrId::Aggression as usize]
                         .to_int()
@@ -1329,23 +1649,42 @@ fn run_next_round(
                     ref_personality,
                     dirty_rep: state.pc_discipline_rep,
                     player_traits: pc_traits,
+                    staff_mods: goat_world::staff::club_staff_mods(own_str),
+                    own_squad: own_squad.clone(),
+                    opp_squad: opp_squad.clone(),
+                    sub_context: Some(sub_context),
                 };
 
                 let result = if play_interactive {
                     let mut ms = start_match(beat_lib, make_setup(&view), &mut match_rng);
+                    let mut shown_moments = 0usize;
                     while !ms.is_complete {
-                        render_beat(out, &ms);
+                        // Commentary feed: auto-flow moments since the last decision.
+                        for m in ms
+                            .moments
+                            .iter()
+                            .skip(shown_moments)
+                            .filter(|m| !m.is_action)
+                        {
+                            writeln!(out, " {:>2}'  {}", m.minute, m.outcome_text).unwrap();
+                        }
+                        shown_moments = ms.moments.len();
                         if ms.final_result.is_some() {
                             break;
                         }
-                        let choice_idx = read_choice(
-                            lines,
-                            out,
-                            ms.current_beat().map(|b| b.choices.len()).unwrap_or(1),
-                        );
-                        ms = advance_beat(ms, choice_idx, beat_lib, &mut match_rng);
-                        if let Some(moment) = ms.moments.last() {
-                            writeln!(out, " {}′ {}", moment.minute, moment.outcome_text).unwrap();
+                        if ms.current_beat().is_some() {
+                            render_beat(out, &ms);
+                            let choice_idx = read_choice(
+                                lines,
+                                out,
+                                ms.current_beat().map(|b| b.choices.len()).unwrap_or(1),
+                            );
+                            ms = advance_beat(ms, choice_idx, beat_lib, &mut match_rng);
+                        } else {
+                            // PA2 M4 watching-from-the-bench: no decision to
+                            // make — the flow runs on until he's subbed on (or
+                            // full time).
+                            ms = advance_beat(ms, 0, beat_lib, &mut match_rng);
                         }
                     }
                     ms.final_result.unwrap_or_else(|| {
@@ -1356,6 +1695,9 @@ fn run_next_round(
                 };
 
                 render_match_result(out, &result, &opp.name);
+                if result.minutes_played < 90 {
+                    writeln!(out, "  ({} minutes on the pitch)", result.minutes_played).unwrap();
+                }
 
                 // Show discipline outcome.
                 if result.red_card {
@@ -1369,15 +1711,50 @@ fn run_next_round(
                     .unwrap();
                 }
 
+                // Danger-man duels: the per-match recognition line (display +
+                // a light form nudge below — nothing else reads it).
+                let danger_duels = result.danger_duels_won as u32 + result.danger_duels_lost as u32;
+                if danger_duels > 0 {
+                    let name = result
+                        .danger_man_name
+                        .as_deref()
+                        .unwrap_or("their danger man");
+                    if result.danger_duels_won >= result.danger_duels_lost {
+                        writeln!(
+                            out,
+                            "  You kept {name} quiet — won {} of {danger_duels} duels against the danger man.",
+                            result.danger_duels_won
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "  {name} had your number — lost {} of {danger_duels} duels to the danger man.",
+                            result.danger_duels_lost
+                        )
+                        .unwrap();
+                    }
+                }
+
+                // PA2 M3: the PC's goals are the credits marked Pc — team goals
+                // finished by a named teammate (incl. off the PC's delivery) no
+                // longer inflate his tally. Assists count his deliveries
+                // finished by teammates (BL5.1 split, via the credit record).
                 let pc_goals = result
-                    .moments
+                    .goal_credits
                     .iter()
-                    .filter(|m| matches!(m.goal_event, Some(ScoreEvent::GoalFor)))
+                    .filter(|c| {
+                        c.event == ScoreEvent::GoalFor
+                            && c.scorer == goat_match::beats::GoalActor::Pc
+                    })
                     .count() as u32;
                 let pc_assists = result
-                    .moments
+                    .goal_credits
                     .iter()
-                    .filter(|m| matches!(m.goal_event, Some(ScoreEvent::AssistFor)))
+                    .filter(|c| {
+                        c.event == ScoreEvent::GoalFor
+                            && c.assist == Some(goat_match::beats::GoalActor::Pc)
+                    })
                     .count() as u32;
                 let pc_decisive = result.moments.iter().filter(|m| is_decisive(m)).count() as u32;
                 let pc_clutch = result.moments.iter().filter(|m| is_clutch(m)).count() as u32;
@@ -1389,39 +1766,132 @@ fn run_next_round(
                     0
                 };
 
-                // Apply match effects (familiarity XP + energy cost).
+                // PA2 M3: persist the individual residue of this match — every
+                // starter's appearance, the real scorers' goals, and the form
+                // update that feeds next week's selection.
                 state = reduce(
                     state,
-                    Intent::ApplyMatchResult {
-                        familiarity_xp: result.familiarity_xp,
-                        energy_cost: Fixed::from_int(25),
-                        injury_weeks: None,
+                    Intent::RecordOrbitMatch {
+                        record: build_orbit_record(
+                            season,
+                            round as u32,
+                            div_idx,
+                            &own_lineup,
+                            opp_lineup,
+                            &result.opp_subs_on,
+                            &result.goal_credits,
+                            pc_result,
+                        ),
                     },
                     &mut GoatRng::new(0),
                 );
 
-                // Apply card result (updates suspensions and discipline rep).
-                if result.yellow_cards > 0 || result.red_card {
+                // PA2 M4: match effects scale with minutes. A DNP (benched all
+                // game) keeps M1.5 semantics: no form/stat gain, no match
+                // counted, no energy cost, trust untouched (favor still drifts).
+                if result.minutes_played > 0 {
+                    // Apply match effects (familiarity XP + energy cost).
+                    let energy_cost = Fixed::from_int(25 * result.minutes_played as i32 / 90);
                     state = reduce(
                         state,
-                        Intent::ApplyCardResult {
-                            competition_id: LEAGUE_COMPETITION_ID,
-                            yellow_cards: result.yellow_cards as u32,
-                            red_card: result.red_card,
+                        Intent::ApplyMatchResult {
+                            familiarity_xp: result.familiarity_xp,
+                            energy_cost,
+                            injury_weeks: None,
                         },
                         &mut GoatRng::new(0),
                     );
-                } else {
-                    // Clean match: slowly recover dirty rep.
-                    state.pc_discipline_rep = (state.pc_discipline_rep - 1).max(0);
+
+                    // Apply card result (updates suspensions and discipline rep).
+                    if result.yellow_cards > 0 || result.red_card {
+                        state = reduce(
+                            state,
+                            Intent::ApplyCardResult {
+                                competition_id: LEAGUE_COMPETITION_ID,
+                                yellow_cards: result.yellow_cards as u32,
+                                red_card: result.red_card,
+                            },
+                            &mut GoatRng::new(0),
+                        );
+                    } else {
+                        // Clean match: slowly recover dirty rep.
+                        state.pc_discipline_rep = (state.pc_discipline_rep - 1).max(0);
+                    }
                 }
 
+                // PA2 M1.5: after a red card the press demands a reaction — this
+                // finally wires the previously orphaned RespondToMedia intent.
+                // Auto-sim weeks (play_interactive == false) skip the prompt.
+                if result.red_card && play_interactive {
+                    writeln!(out, "  The press wants a reaction to the red card.").unwrap();
+                    writeln!(out, "  [C] Contrite   [D] Defiant").unwrap();
+                    write!(out, "  > ").unwrap();
+                    out.flush().unwrap();
+                    let contrite =
+                        !matches!(lines.next(), Some(Ok(l)) if l.trim().eq_ignore_ascii_case("D"));
+                    state = reduce(
+                        state,
+                        Intent::RespondToMedia { contrite },
+                        &mut GoatRng::new(0),
+                    );
+                    if contrite {
+                        writeln!(out, "  You apologise and take responsibility.").unwrap();
+                    } else {
+                        writeln!(out, "  You stand your ground. The manager notes it.").unwrap();
+                        let shock = goat_world::manager::media_defiant_favor_delta(&mgr);
+                        if shock != 0 {
+                            state = reduce(
+                                state,
+                                Intent::ApplyManagerRelation {
+                                    trust_delta: 0,
+                                    favor_delta: shock,
+                                },
+                                &mut GoatRng::new(0),
+                            );
+                        }
+                    }
+                }
+
+                // Manager reacts to the week: output + training attitude move trust;
+                // favor drifts toward its recomputed base. The output here is the
+                // minutes-normalised rating (PA2 M4), so a short cameo barely moves
+                // him — and a DNP passes None (trust frozen, locked M1.5 rule).
+                let output_seen = (result.minutes_played > 0).then_some(result.player_output);
+                let (trust_delta, favor_delta) =
+                    manager_round_drift(&mgr, &state, &mgr_nat, output_seen);
+                if trust_delta != 0 || favor_delta != 0 {
+                    state = reduce(
+                        state,
+                        Intent::ApplyManagerRelation {
+                            trust_delta,
+                            favor_delta,
+                        },
+                        &mut GoatRng::new(0),
+                    );
+                }
+
+                // M4: DNP weeks report output 0 so ApplyRoundResult skips the
+                // form EMA and the appearance count (M1.5 bench semantics).
+                // Danger-man duels nudge the form input (Tùng-locked): keeping
+                // the danger man quiet in a defeat still gains a little form;
+                // being run ragged by him costs a little extra. ±6 max on the
+                // 0–100 input (≤0.9 form points after the 0.15 EMA).
+                let pc_output = if result.minutes_played > 0 {
+                    (result.player_output
+                        + goat_match::sim::danger_form_delta(
+                            result.danger_duels_won,
+                            result.danger_duels_lost,
+                        ))
+                    .clamp(0, 100)
+                } else {
+                    0
+                };
                 (
                     pc_goals,
                     pc_assists,
                     pc_decisive,
                     pc_clutch,
-                    result.player_output,
+                    pc_output,
                     pc_result,
                     Some(result),
                 )
@@ -1652,9 +2122,17 @@ fn maybe_play_cup_fixture(
                 .default_role(),
             player_attrs: view.current,
             player_familiarity: view.familiarity,
-            own_strength: own_str,
-            opp_strength: opp.strength,
-            opp_name: opp.name.clone(),
+            own_profile: goat_core::tactical::TacticalProfile::derive(
+                own_str,
+                pc_club_id as u32,
+                cup_seed,
+            ),
+            opp_profile: goat_core::tactical::TacticalProfile::derive(
+                opp.strength,
+                fixture.opponent as u32,
+                cup_seed,
+            ),
+            opp_name: static_name(&opp.name),
             form: state.pc_form,
             player_aggression: view.current[goat_core::attrs::AttrId::Aggression as usize]
                 .to_int()
@@ -1662,6 +2140,18 @@ fn maybe_play_cup_fixture(
             ref_personality,
             dirty_rep: state.pc_discipline_rep,
             player_traits: pc_traits,
+            staff_mods: state.pc_staff_mods,
+            own_squad: goat_match::squad::SquadSheet::stub(
+                own_str,
+                cup_seed ^ 0x5A06_0001,
+                (4, 3, 3),
+            ),
+            opp_squad: goat_match::squad::SquadSheet::stub(
+                opp.strength,
+                cup_seed ^ 0x5A06_0002,
+                (4, 3, 3),
+            ),
+            sub_context: None,
         };
         let result = auto_play_match(beat_lib, setup, &mut match_rng);
         render_match_result(out, &result, &opp.name);
@@ -1796,9 +2286,13 @@ fn play_orbit_match(
                 .default_role(),
             player_attrs: view.current,
             player_familiarity: view.familiarity,
-            own_strength: own_str,
-            opp_strength,
-            opp_name: opp_name.to_string(),
+            own_profile: goat_core::tactical::TacticalProfile::derive(
+                own_str,
+                0xCA11_0401, // national-team orbit match: no club id in scope
+                seed,
+            ),
+            opp_profile: goat_core::tactical::TacticalProfile::derive(opp_strength, 0xA17, seed),
+            opp_name: static_name(opp_name),
             form: state.pc_form,
             player_aggression: view.current[goat_core::attrs::AttrId::Aggression as usize]
                 .to_int()
@@ -1806,6 +2300,14 @@ fn play_orbit_match(
             ref_personality,
             dirty_rep: state.pc_discipline_rep,
             player_traits: pc_traits,
+            staff_mods: state.pc_staff_mods,
+            own_squad: goat_match::squad::SquadSheet::stub(own_str, seed ^ 0x5A06_0001, (4, 3, 3)),
+            opp_squad: goat_match::squad::SquadSheet::stub(
+                opp_strength,
+                seed ^ 0x5A06_0002,
+                (4, 3, 3),
+            ),
+            sub_context: None,
         };
         let result = auto_play_match(beat_lib, setup, &mut match_rng);
         render_match_result(out, &result, opp_name);
@@ -2497,8 +2999,442 @@ fn competition_label(competition_id: goat_calendar::CompetitionId) -> &'static s
     }
 }
 
-// ── Table display ─────────────────────────────────────────────────────────────
+/// Assemble the individual residue of one deep-simmed PC match — one credit
+/// line per starter on each side (an appearance + result for the form EMA),
+/// with goals/assists mapped off the engine's goal credits. `own_result` is
+/// from the PC's club's perspective; the opponent's lines get the mirror.
+#[allow(clippy::too_many_arguments)]
+fn build_orbit_record(
+    season: u32,
+    round: u32,
+    div_idx: usize,
+    own_lineup: &[usize],
+    opp_lineup: &[usize],
+    opp_subs_on: &[u32],
+    goal_credits: &[goat_match::beats::GoalCredit],
+    own_result: i8,
+) -> goat_core::state::OrbitMatchRecord {
+    use goat_match::beats::GoalActor;
+    let mut contributions: std::collections::HashMap<u32, (u8, u8)> =
+        std::collections::HashMap::new();
+    for gc in goal_credits {
+        if let GoalActor::Npc(Some(id)) = gc.scorer {
+            contributions.entry(id).or_insert((0, 0)).0 += 1;
+        }
+        if let Some(GoalActor::Npc(Some(id))) = gc.assist {
+            contributions.entry(id).or_insert((0, 0)).1 += 1;
+        }
+    }
+    let mut credits = Vec::with_capacity(own_lineup.len() + opp_lineup.len() + opp_subs_on.len());
+    for (&idx, result) in own_lineup
+        .iter()
+        .map(|i| (i, own_result))
+        .chain(opp_lineup.iter().map(|i| (i, -own_result)))
+    {
+        let (goals, assists) = contributions.get(&(idx as u32)).copied().unwrap_or((0, 0));
+        credits.push(goat_core::state::NpcMatchCredit {
+            pop_idx: idx as u32,
+            goals,
+            assists,
+            result,
+        });
+    }
+    // Opposition subs who actually came on (M4 follow-up): they earned an
+    // appearance and any goals/assists, but are not in the starting-XI list.
+    for &id in opp_subs_on {
+        let (goals, assists) = contributions.get(&id).copied().unwrap_or((0, 0));
+        credits.push(goat_core::state::NpcMatchCredit {
+            pop_idx: id,
+            goals,
+            assists,
+            result: -own_result,
+        });
+    }
+    goat_core::state::OrbitMatchRecord {
+        season,
+        round,
+        div: div_idx as u8,
+        credits,
+    }
+}
 
+// ── PA2 M1.5: manager relationship helpers ────────────────────────────────────
+
+/// Favor inputs from current state. `mgr_nation_name` is the manager's nation's
+/// display name — compared against the PC's nationality string (both come from
+/// the same `WorldGenesis` nation list).
+fn favor_inputs(state: &WorldState, mgr_nation_name: &str) -> goat_world::manager::FavorInputs {
+    goat_world::manager::FavorInputs {
+        same_nation: mgr_nation_name == state.pc_nationality,
+        marketability: state.pc_marketability,
+        fan_rep: state.pc_club_fan_rep,
+        character_rep: state.pc_character_rep,
+        discipline_rep: state.pc_discipline_rep,
+        lifestyle: state.pc_lifestyle,
+    }
+}
+
+/// The manager's nation display name, resolved against the live world.
+fn mgr_nation_name(world: &WorldGenesis, mgr: &goat_world::manager::ManagerProfile) -> String {
+    world
+        .nations
+        .get(mgr.nation as usize)
+        .map(|n| n.name.clone())
+        .unwrap_or_default()
+}
+
+/// Trust/favor baseline on arrival at a club (new game / transfer).
+fn manager_relation_base(
+    mgr: &goat_world::manager::ManagerProfile,
+    state: &WorldState,
+    mgr_nation: &str,
+    pc_age_years: u32,
+) -> (i32, i32) {
+    (
+        goat_world::manager::trust_base(mgr, pc_age_years),
+        goat_world::manager::favor_base(mgr, &favor_inputs(state, mgr_nation)),
+    )
+}
+
+/// Per-round drift: trust moves on match output (played weeks only) plus the
+/// week's training attitude; favor drifts one point toward its recomputed base.
+/// Benched weeks pass `match_output: None` — no trust change (locked design).
+fn manager_round_drift(
+    mgr: &goat_world::manager::ManagerProfile,
+    state: &WorldState,
+    mgr_nation: &str,
+    match_output: Option<i32>,
+) -> (i32, i32) {
+    let trust_delta = match match_output {
+        Some(output) => {
+            goat_world::manager::trust_match_delta(mgr, output)
+                + goat_world::manager::trust_training_delta(
+                    mgr,
+                    state.pc_week_training_done,
+                    state.pc_routine.intensity,
+                )
+        }
+        None => 0,
+    };
+    let favor_delta = goat_world::manager::favor_drift(
+        state.pc_manager_favor,
+        goat_world::manager::favor_base(mgr, &favor_inputs(state, mgr_nation)),
+    );
+    (trust_delta, favor_delta)
+}
+
+// ── Personal staff (Phase C) ──────────────────────────────────────────────────
+
+const PERSONAL_ROLE_NAMES: [&str; 5] = [
+    "Personal Trainer (stamina)",
+    "Nutritionist (development)",
+    "Psychologist (headspace)",
+    "Physio (injury recovery)",
+    "Agent (negotiation)",
+];
+
+/// Recompute the merged staff bundle after any hire/fire/transfer:
+/// per-domain best of club-provided and personally hired staff.
+fn refresh_staff_mods(state: &mut WorldState) {
+    state.pc_staff_mods = state
+        .pc_club_staff_mods
+        .best_of(goat_core::staff::personal_staff_mods(
+            &state.pc_personal_staff,
+        ));
+}
+
+/// Hire/fire personal staff (design C — pay-to-upgrade from wages).
+fn run_staff_menu(
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+    out: &mut impl Write,
+    mut state: WorldState,
+) -> WorldState {
+    use goat_core::staff::{PersonalStaff, NUM_PERSONAL_ROLES};
+
+    loop {
+        writeln!(
+            out,
+            "\n--- PERSONAL STAFF (savings: {}) ---",
+            state.pc_savings
+        )
+        .unwrap();
+        for (i, name) in PERSONAL_ROLE_NAMES.iter().enumerate() {
+            let s = state.pc_personal_staff[i];
+            if s.quality > 0 {
+                writeln!(
+                    out,
+                    "  {}. {} — quality {} ({}k/yr)",
+                    i + 1,
+                    name,
+                    s.quality,
+                    s.wage_annual
+                )
+                .unwrap();
+            } else {
+                writeln!(out, "  {}. {} — vacant", i + 1, name).unwrap();
+            }
+        }
+        let total: i64 = state.pc_personal_staff.iter().map(|s| s.wage_annual).sum();
+        writeln!(
+            out,
+            "  Total staff wages: {total}k/yr   [1-5] manage role   [B] Back"
+        )
+        .unwrap();
+
+        let choice = prompt_or_exit(lines, out, ">");
+        let idx: usize = match choice.trim().parse::<usize>() {
+            Ok(n) if (1..=NUM_PERSONAL_ROLES).contains(&n) => n - 1,
+            _ => return state,
+        };
+        let cur = state.pc_personal_staff[idx];
+        if cur.quality > 0 {
+            writeln!(
+                out,
+                "  Fire {} (quality {})? [y/N]",
+                PERSONAL_ROLE_NAMES[idx], cur.quality
+            )
+            .unwrap();
+            if matches!(
+                prompt_or_exit(lines, out, ">")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "y" | "yes"
+            ) {
+                state.pc_personal_staff[idx] = PersonalStaff::default();
+                refresh_staff_mods(&mut state);
+                writeln!(out, "  Staff member released.").unwrap();
+            }
+        } else {
+            // Candidate market: one deterministic candidate per role per season.
+            let role_tag = (idx as u64 + 1) * 0x9E37;
+            let mut rng =
+                GoatRng::new(state.world_seed ^ ((state.season_number as u64) << 24) ^ role_tag);
+            let quality = rng.next_range_u64(40, 95) as u8;
+            let wage = quality as i64 * 2;
+            writeln!(
+                out,
+                "  Candidate for {}: quality {}, asks {}k/yr. Hire? [y/N]",
+                PERSONAL_ROLE_NAMES[idx], quality, wage
+            )
+            .unwrap();
+            if matches!(
+                prompt_or_exit(lines, out, ">")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "y" | "yes"
+            ) {
+                state.pc_personal_staff[idx] = PersonalStaff {
+                    quality,
+                    wage_annual: wage,
+                };
+                refresh_staff_mods(&mut state);
+                writeln!(out, "  Hired! Wages are deducted at season end.").unwrap();
+            }
+        }
+    }
+}
+
+// ── Academy (U21) start (local Phase B) ───────────────────────────────────────
+
+/// One academy (U21) week: the PC plays a youth match (interactive or auto)
+/// instead of the league fixture, builds hype, and may break through to the
+/// first team. The league round still resolves — the first team plays without
+/// him (neutral PC contribution).
+#[allow(clippy::too_many_arguments)]
+fn run_academy_round(
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+    out: &mut impl Write,
+    mut state: WorldState,
+    play_interactive: bool,
+    beat_lib: &BeatLibrary,
+    pc_traits: PlayerTraits,
+    world: &WorldGenesis,
+) -> WorldState {
+    use goat_core::week::apply_academy_match;
+
+    let pc_id = match state.pc_player_id {
+        Some(id) => id,
+        None => return state,
+    };
+    let round = state.season_round as usize;
+    let season = state.season_number;
+    let div_idx = state.pc_div_idx as usize;
+    let pc_club_id = state.pc_club_idx as usize;
+    let world_seed = state.world_seed;
+    let div_clubs = &world.leagues[div_idx].clubs;
+    let club_str = world.clubs[pc_club_id].strength;
+
+    // U21 opponent: another club's youth side from the same division.
+    let match_seed = world_seed ^ ((season as u64) << 32) ^ (round as u64) ^ 0xACA_DE11;
+    let mut match_rng = GoatRng::new(match_seed);
+    let opp_pos = (club_div_pos_in(div_clubs, pc_club_id) + 1 + (round % (CLUBS_PER_DIV - 1)))
+        % CLUBS_PER_DIV;
+    let opp_id = div_clubs[opp_pos];
+    let opp_name = format!("{} U21", world.clubs[opp_id].name);
+    let own_u21 = club_str.saturating_sub(12).max(20);
+    let opp_u21 = club_str.saturating_sub(18).max(15);
+
+    writeln!(
+        out,
+        "\n  ACADEMY — {} U21 vs {}",
+        world.clubs[pc_club_id].name, opp_name
+    )
+    .unwrap();
+
+    let ref_personality = {
+        let mut rp_rng = GoatRng::new(match_seed ^ 0xBADCAFE);
+        RefPersonality::from_rng(&mut rp_rng)
+    };
+    let view = state.players.snapshot(pc_id);
+    let make_setup = |view: &goat_core::player::PlayerView| MatchSetup {
+        player_role: PrimaryPosition::from_u8(state.pc_position)
+            .unwrap_or(PrimaryPosition::ST)
+            .default_role(),
+        player_attrs: view.current,
+        player_familiarity: view.familiarity,
+        own_profile: goat_core::tactical::TacticalProfile::derive(
+            own_u21,
+            pc_club_id as u32,
+            world_seed,
+        ),
+        opp_profile: goat_core::tactical::TacticalProfile::derive(
+            opp_u21,
+            opp_id as u32,
+            world_seed,
+        ),
+        opp_name: static_name(&opp_name),
+        form: state.pc_form,
+        player_aggression: view.current[goat_core::attrs::AttrId::Aggression as usize]
+            .to_int()
+            .clamp(1, 99) as u8,
+        ref_personality,
+        dirty_rep: state.pc_discipline_rep,
+        player_traits: pc_traits,
+        staff_mods: goat_world::staff::club_staff_mods(own_u21),
+        // Academy matches get synthetic U21 sheets (real U21 rosters are not
+        // modelled — the population tracks first-team squads only).
+        own_squad: goat_match::squad::SquadSheet::stub(
+            own_u21,
+            match_seed ^ 0xACAD_0001,
+            (4, 3, 3),
+        ),
+        opp_squad: goat_match::squad::SquadSheet::stub(
+            opp_u21,
+            match_seed ^ 0xACAD_0002,
+            (4, 3, 3),
+        ),
+        sub_context: None,
+    };
+
+    let result = if play_interactive {
+        let mut ms = start_match(beat_lib, make_setup(&view), &mut match_rng);
+        let mut shown_moments = 0usize;
+        while !ms.is_complete {
+            for m in ms
+                .moments
+                .iter()
+                .skip(shown_moments)
+                .filter(|m| !m.is_action)
+            {
+                writeln!(out, " {:>2}'  {}", m.minute, m.outcome_text).unwrap();
+            }
+            shown_moments = ms.moments.len();
+            render_beat(out, &ms);
+            if ms.final_result.is_some() {
+                break;
+            }
+            let choice_idx = read_choice(
+                lines,
+                out,
+                ms.current_beat().map(|b| b.choices.len()).unwrap_or(1),
+            );
+            ms = advance_beat(ms, choice_idx, beat_lib, &mut match_rng);
+        }
+        ms.final_result.unwrap_or_else(|| {
+            auto_play_match(beat_lib, make_setup(&view), &mut GoatRng::new(match_seed))
+        })
+    } else {
+        auto_play_match(beat_lib, make_setup(&view), &mut match_rng)
+    };
+
+    render_match_result(out, &result, &opp_name);
+
+    // Match load still costs energy and builds role familiarity.
+    state = reduce(
+        state,
+        Intent::ApplyMatchResult {
+            familiarity_xp: result.familiarity_xp,
+            energy_cost: Fixed::from_int(25),
+            injury_weeks: None,
+        },
+        &mut GoatRng::new(0),
+    );
+
+    // Breakthrough check (multi-factor: performance, age, fit, hype).
+    let view = state.players.snapshot(pc_id);
+    let best_fam = view.familiarity.iter().map(|&t| t as u8).max().unwrap_or(0);
+    let age_years = view.age_weeks / 52;
+    let mut bt_rng = GoatRng::new(match_seed ^ 0xB12A_9000);
+    let promoted = apply_academy_match(
+        &mut state,
+        result.player_output,
+        age_years,
+        best_fam,
+        &mut bt_rng,
+    );
+    let avg = 50 + state.pc_academy_hype / state.pc_academy_matches.max(1) as i32;
+    writeln!(
+        out,
+        "  Academy: {} U21 match(es), avg output {}, hype {}.",
+        state.pc_academy_matches, avg, state.pc_academy_hype
+    )
+    .unwrap();
+    if promoted {
+        writeln!(
+            out,
+            "\n  ★ BREAKTHROUGH! The first team calls — you are promoted from the academy! ★"
+        )
+        .unwrap();
+    }
+
+    // The league round resolves without the PC (neutral contribution).
+    let all_fixtures = round_fixtures(world_seed, season, div_idx, div_clubs, round);
+    let sim_seed = world_seed ^ ((season as u64) << 32) ^ (round as u64) ^ 0xfeed;
+    let mut sim_rng = GoatRng::new(sim_seed);
+    let mut round_results: Vec<(u8, u8, u32, u32)> = Vec::new();
+    for f in &all_fixtures {
+        let (gf, ga) = sim_team_match(
+            world.clubs[f.home].strength,
+            world.clubs[f.away].strength,
+            &mut sim_rng,
+        );
+        let h_pos = club_div_pos_in(div_clubs, f.home) as u8;
+        let a_pos = club_div_pos_in(div_clubs, f.away) as u8;
+        round_results.push((h_pos, a_pos, gf, ga));
+    }
+    reduce(
+        state,
+        Intent::ApplyRoundResult {
+            competition_id: LEAGUE_COMPETITION_ID,
+            pc_goals: 0,
+            pc_assists: 0,
+            pc_decisive_count: 0,
+            pc_clutch_count: 0,
+            fixture_importance: goat_calendar::FixtureImportance::League,
+            pc_output: 50,
+            pc_result: 0,
+            round_results,
+            rest_weeks: goat_world::rest_weeks_after_round(round),
+            week_ends: goat_world::week_ends_after_round(round),
+        },
+        &mut GoatRng::new(0),
+    )
+}
+
+// ── Table display ─────────────────────────────────────────────────────────────
+// ── Table display ─────────────────────────────────────────────────────────────
 fn render_table(out: &mut impl Write, state: &WorldState, world: &WorldGenesis) {
     let div_idx = state.pc_div_idx as usize;
     let div_club_ids = &world.leagues[div_idx].clubs;
@@ -2905,30 +3841,78 @@ fn generate_transfer_offers(
 ) -> Vec<(usize, u8, i64, u32)> {
     // Returns Vec of (club_idx, div_idx, wage_offer, length)
     use goat_rng::RngSource;
-    let form = state.pc_form.to_int();
+    use goat_world::scout::scout_estimate;
     let age = view.age_weeks / 52;
-    // Only generate offers if form > 55 and age < 34
-    if form < 55 || age >= 34 {
+    let mut rng = GoatRng::new(state.world_seed ^ ((state.season_number as u64) << 32) ^ 0xA11BEEF);
+    // Clubs scout OBSERVED performance (form + this season's average output),
+    // never the hidden attributes — and sometimes they read it wrong. NOTE:
+    // this must be the per-match AVERAGE, mirroring best_season_avg_output —
+    // the cumulative season SUM (~1800 for a full season) saturates
+    // scout_estimate's 1..99 clamp, leaving every regular scouted at 99.
+    let season_avg = if state.pc_season_matches > 0 {
+        (state.pc_season_output / state.pc_season_matches as i32).clamp(0, 100)
+    } else {
+        0
+    };
+    let observed = (state.pc_form.to_int() + season_avg) / 2;
+    let scouted = scout_estimate(observed, &mut rng);
+    // Only generate offers if the scouted level impresses and age < 34
+    if scouted < 55 || age >= 34 {
         return Vec::new();
     }
-    let mut rng = GoatRng::new(state.world_seed ^ ((state.season_number as u64) << 32) ^ 0xA11BEEF);
     let n_offers = rng.next_range_u64(0, 2) as usize; // 0-2 offers
     let mut offers = Vec::new();
     let num_leagues = world.leagues.len() as u64;
     for _ in 0..n_offers {
-        // Pick a random club from a different division.
-        let target_div = ((state.pc_div_idx as u64 + 1 + rng.next_range_u64(0, num_leagues - 2))
-            % num_leagues) as usize;
-        let league_clubs = &world.leagues[target_div].clubs;
-        let club_pos = rng.next_range_u64(0, league_clubs.len() as u64 - 1) as usize;
-        let club_id = league_clubs[club_pos];
-        let target_strength = world.clubs[club_id].strength;
-        let wage_offer =
-            state.pc_wage_annual + (target_strength as i64 * 2) + rng.next_range_u64(0, 50) as i64;
-        let length = 2 + rng.next_range_u64(0, 2) as u32;
-        if club_id != state.pc_club_idx as usize {
-            offers.push((club_id, target_div as u8, wage_offer, length));
+        // Merit-based scouting: sample a few candidate clubs from other divisions
+        // and prefer whichever one's strength best matches the scouted level — a
+        // heavily-scouted player draws interest from stronger sides, not a
+        // uniformly random one. One runner-up slot (20% of the time) keeps some
+        // noise so it's not a deterministic strength-matcher.
+        const CANDIDATES: usize = 3;
+        let mut best: Option<(usize, usize, i32)> = None; // (club_id, div_idx, gap)
+        let mut runner_up: Option<(usize, usize, i32)> = None;
+        for _ in 0..CANDIDATES {
+            let cand_div =
+                ((state.pc_div_idx as u64 + 1 + rng.next_range_u64(0, 2)) % num_leagues) as usize;
+            let cand_pos =
+                rng.next_range_u64(0, (world.leagues[cand_div].clubs.len() - 1) as u64) as usize;
+            let cand_id = world.leagues[cand_div].clubs[cand_pos];
+            if cand_id == state.pc_club_idx as usize {
+                continue;
+            }
+            let gap = (world.clubs[cand_id].strength as i32 - scouted).abs();
+            match best {
+                Some((_, _, best_gap)) if gap >= best_gap => {
+                    runner_up = Some((cand_id, cand_div, gap))
+                }
+                _ => {
+                    runner_up = best;
+                    best = Some((cand_id, cand_div, gap));
+                }
+            }
         }
+        let picked = if rng.next_range_u64(0, 99) < 80 {
+            best.or(runner_up)
+        } else {
+            runner_up.or(best)
+        };
+        let Some((club_id, target_div, _)) = picked else {
+            continue;
+        };
+        let target_strength = world.clubs[club_id].strength;
+        // Wage follows the scouted level — an overrated player gets overpaid.
+        // A personal agent negotiates the number up.
+        let agent_q =
+            state.pc_personal_staff[goat_core::staff::PersonalRole::Agent as usize].quality as i64;
+        let wage_offer = (state.pc_wage_annual
+            + (target_strength as i64 * 2)
+            + (scouted as i64 - 50) * 3
+            + rng.next_range_u64(0, 50) as i64)
+            * (100 + agent_q / 4)
+            / 100;
+        let length = 2 + rng.next_range_u64(0, 2) as u32;
+        offers.push((club_id, target_div as u8, wage_offer, length));
     }
     offers
 }
@@ -2991,7 +3975,30 @@ fn run_transfer_window(
                     state.pc_club, club.name
                 )
                 .unwrap();
-                let fee_bonus = (world.clubs[state.pc_club_idx as usize].strength as i64) * 3;
+                let agent_q = state.pc_personal_staff
+                    [goat_core::staff::PersonalRole::Agent as usize]
+                    .quality as i64;
+                // Fee reflects what the selling club can actually extract: years
+                // left on contract (leverage — an out-of-contract star walks for
+                // free, no fee owed), age (resale value peaks young and fades),
+                // and current form. Previously a flat function of the old club's
+                // strength alone, regardless of any of that.
+                let age = view.age_weeks / 52;
+                let contract_years = state.pc_contract_seasons_left.min(3) as i64;
+                let age_factor = (120 - (age as i64 - 23).max(0) * 4).clamp(40, 120);
+                let form_factor = state.pc_form.to_int().clamp(20, 100) as i64;
+                let fee_bonus = if contract_years == 0 {
+                    0
+                } else {
+                    world.clubs[state.pc_club_idx as usize].strength as i64
+                        * contract_years
+                        * age_factor
+                        / 100
+                        * form_factor
+                        / 100
+                        * (100 + agent_q / 2)
+                        / 100
+                };
                 state = reduce(
                     state,
                     Intent::ExecuteTransfer {
@@ -3001,6 +4008,7 @@ fn run_transfer_window(
                         new_length: length,
                         new_club_name: club.name.clone(),
                         facilities_mult: club.facilities_mult(),
+                        staff_mods: goat_world::staff::club_staff_mods(club.strength),
                         fee_bonus,
                     },
                     &mut GoatRng::new(0),
@@ -3015,9 +4023,25 @@ fn run_contract_negotiation(
     lines: &mut impl Iterator<Item = io::Result<String>>,
     out: &mut impl Write,
     mut state: WorldState,
+    view: &PlayerView,
 ) -> WorldState {
-    let new_wage = state.pc_wage_annual + (state.pc_form.to_int() as i64 / 10) * 5;
-    let new_length = 2u32;
+    // PA2 M1.5: the manager's trust feeds the renewal offer — a trusted player
+    // is one the club wants to keep (±10k at the extremes). Current quality
+    // (OVR) and age now shape both the wage bump and how long a term the club
+    // is willing to commit to — previously wage ignored OVR entirely and length
+    // was a flat 2 seasons whether the player was 18 or 35.
+    let age = view.age_weeks / 52;
+    let current_ovr = ovr(&view.current, view.primary_position).to_int() as i64;
+    let new_wage = state.pc_wage_annual
+        + (state.pc_form.to_int() as i64 / 10) * 5
+        + (current_ovr - 50).max(0) * 3
+        + (state.pc_manager_trust as i64 - 50) / 5;
+    let new_length: u32 = match age {
+        ..=23 => 4,
+        24..=27 => 3,
+        28..=31 => 2,
+        _ => 1,
+    };
 
     writeln!(out, "\n╔══════════════════════════════════════════════╗").unwrap();
     writeln!(out, "║  CONTRACT RENEWAL — {}  ║", state.pc_club).unwrap();
@@ -3060,53 +4084,36 @@ fn run_contract_negotiation(
 
 // ── Phase 9: Peer cohort helpers ──────────────────────────────────────────────
 
-const PEER_NAMES_BY_NATION: &[(&str, &[&str])] = &[
-    (
-        "England",
-        &[
-            "J. Smith",
-            "T. Williams",
-            "O. Brown",
-            "L. Taylor",
-            "E. Jones",
-            "C. Davis",
-            "M. Wilson",
-            "A. Moore",
-        ],
-    ),
-    (
-        "Brazil",
-        &[
-            "R. Silva",
-            "G. Santos",
-            "F. Oliveira",
-            "M. Souza",
-            "L. Costa",
-            "P. Ferreira",
-            "A. Alves",
-            "D. Lima",
-        ],
-    ),
-];
-
-fn build_peer_cohort(world_seed: u64, nationality: &str) -> Vec<goat_core::state::PeerState> {
+/// Build the PC's generation cohort from the generated world: names come from
+/// the deterministic `name_from_seed` pool, nationality is the PC's division's
+/// nation, and each peer is anchored to a real club slot in the PC's division
+/// (mixed into its seed, since `PeerState` carries no club field).
+fn build_peer_cohort(
+    world_seed: u64,
+    world: &WorldGenesis,
+    pc_div_idx: usize,
+) -> Vec<goat_core::state::PeerState> {
     use goat_rng::RngSource;
-    let names = PEER_NAMES_BY_NATION
-        .iter()
-        .find(|(n, _)| *n == nationality)
-        .map(|(_, names)| *names)
-        .unwrap_or(PEER_NAMES_BY_NATION[0].1);
+    use goat_world::history::name_from_seed;
 
+    let nat = world
+        .nation_name(world.leagues[pc_div_idx].nation)
+        .to_string();
+    let div = &world.leagues[pc_div_idx].clubs;
     let mut rng = GoatRng::new(world_seed ^ 0xC0_CA_FE_BE_EF_u64);
     (0..8)
-        .map(|i| goat_core::state::PeerState {
-            seed: rng.next_u64(),
-            name: names[i % names.len()].to_string(),
-            nationality: nationality.to_string(),
-            career_goals: 0,
-            career_matches: 0,
-            avg_output: 0,
-            titles: 0,
+        .map(|_| {
+            let seed = rng.next_u64();
+            let club_id = div[rng.next_range_u64(0, (CLUBS_PER_DIV - 1) as u64) as usize];
+            goat_core::state::PeerState {
+                seed: seed ^ club_id as u64,
+                name: name_from_seed(seed),
+                nationality: nat.clone(),
+                career_goals: 0,
+                career_matches: 0,
+                avg_output: 0,
+                titles: 0,
+            }
         })
         .collect()
 }
@@ -3712,13 +4719,10 @@ fn render_world_screen(out: &mut impl Write, state: &WorldState, world: &WorldGe
         .unwrap();
     }
 
-    // Your generation: batch-tick the cohort up to now, then crystallise.
-    let league_clubs = world.static_league_clubs();
-    let mut pop = goat_world::population::genesis(seed, world);
+    // Your generation: batch-tick the cohort up to now (orbit residue replayed,
+    // PA2 M3 — the rival race sees real deep-sim stats), then crystallise.
     let seasons = state.season_number.max(1);
-    for s in 1..=seasons {
-        goat_world::batch_tick::batch_tick_season(&mut pop, world, &league_clubs, seed, s, s * 52);
-    }
+    let pop = goat_world::orbit::rebuild_population(seed, seasons + 1, &state.orbit_records);
     writeln!(out, "\n  YOUR GENERATION").unwrap();
     match crystallise_rival(&pop, 16 * 52, state.pc_career_goals, state.pc_league_titles) {
         RivalVerdict::Rival {

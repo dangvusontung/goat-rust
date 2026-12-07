@@ -18,6 +18,7 @@ use crate::tuning::{
     FAM_XP_UNCONVINCING, GROWTH_MULT_HIGH, GROWTH_MULT_LOW, GROWTH_MULT_MED,
     GROWTH_SINGLE_WEEK_CAP, GROWTH_VARIANCE_RAW, INJURY_LIFESTYLE_X10_BALANCED,
     INJURY_LIFESTYLE_X10_FLASHY, INJURY_LIFESTYLE_X10_PRO, INJURY_WEEKS_MAX, INJURY_WEEKS_MIN,
+    INTENSITY_CEILING_HIGH, INTENSITY_CEILING_LOW, INTENSITY_CEILING_MED,
     LIFESTYLE_CEILING_BALANCED, LIFESTYLE_CEILING_FLASHY, LIFESTYLE_CEILING_PRO, W_IMP, W_KEY,
 };
 
@@ -96,6 +97,60 @@ pub enum DevelopmentEvent {
     },
 }
 
+// ── Academy breakthrough (Phase B) ────────────────────────────────────────────
+
+/// Multi-factor breakthrough chance (percent) for an academy (U21) player to
+/// be promoted to the first team this week — the PC path of design B.1,
+/// modelled on Match Flow's `situation_weight` (factors sum, then roll).
+///
+/// Factors:
+/// - performance: average U21 output vs the 52 baseline (±~48)
+/// - age pressure: older prospects force the issue (0 at 16 → +32 at 20+)
+/// - tactical fit: best role-familiarity tier (0/6/12/18)
+/// - media hype: accumulated hype per match (unbounded, grows with good runs)
+///
+/// Pure — the caller rolls the dice.
+pub fn academy_breakthrough_pct(
+    avg_output: i32,
+    age_years: u32,
+    best_familiarity_tier: u8,
+    hype: i32,
+) -> i32 {
+    let perf = (avg_output - 52) * 2;
+    let age = ((age_years as i32 - 16).max(0) * 8).min(32);
+    let fit = (best_familiarity_tier as i32 - 1).clamp(0, 3) * 6;
+    let hy = (hype / 4).clamp(-10, 25);
+    (8 + perf + age + fit + hy).clamp(2, 95)
+}
+
+/// Age at which the academy can no longer hold a player — automatic promotion.
+pub const ACADEMY_MAX_AGE_YEARS: u32 = 21;
+
+/// Record one academy (U21) match on the state and decide whether the PC
+/// breaks through to the first team this week. Returns true on promotion.
+pub fn apply_academy_match(
+    state: &mut crate::state::WorldState,
+    output: i32,
+    age_years: u32,
+    best_familiarity_tier: u8,
+    rng: &mut impl RngSource,
+) -> bool {
+    state.pc_academy_matches += 1;
+    state.pc_academy_hype += output - 50;
+    let avg_output = 50 + state.pc_academy_hype / state.pc_academy_matches as i32;
+    let pct = academy_breakthrough_pct(
+        avg_output,
+        age_years,
+        best_familiarity_tier,
+        state.pc_academy_hype,
+    );
+    let promoted = age_years >= ACADEMY_MAX_AGE_YEARS || rng.next_range_u64(1, 100) <= pct as u64;
+    if promoted {
+        state.pc_in_academy = false;
+    }
+    promoted
+}
+
 // ── Main entry point ──────────────────────────────────────────────────────────
 
 /// Advance the simulation by one week, returning the updated store and any
@@ -106,6 +161,7 @@ pub fn advance_week(
     routine: &Routine,
     facilities_mult: Fixed,
     lifestyle: u8,
+    injury_duration_pct: i32,
     rng: &mut impl RngSource,
 ) -> Vec<DevelopmentEvent> {
     let mut events: Vec<DevelopmentEvent> = Vec::new();
@@ -142,7 +198,9 @@ pub fn advance_week(
     let durability_x10 = players.get_durability_x10(pc_id);
     let inj_prob = injury_prob(new_energy, intensity, age_years, lifestyle, durability_x10);
     if rng.next_range_u64(0, 999) < inj_prob as u64 {
-        let dur = rng.next_range_u8(INJURY_WEEKS_MIN, INJURY_WEEKS_MAX) as u32;
+        // Club/personal physio scales the recovery timeline (1000 = neutral).
+        let raw_dur = rng.next_range_u8(INJURY_WEEKS_MIN, INJURY_WEEKS_MAX) as i32;
+        let dur = (raw_dur * injury_duration_pct / 1000).max(1) as u32;
         players.set_injury_weeks(pc_id, dur);
         events.push(DevelopmentEvent::Injury { weeks: dur });
         // Return early — injured this week, no training
@@ -176,7 +234,14 @@ pub fn advance_week(
         let cur = players.get_current(pc_id, a);
         // Effective ceiling: a flashy lifestyle burns a little of the potential, so
         // the player never quite reaches the top (still ≤ potential — pillar §2.4).
-        let pot = players.get_potential(pc_id, a) * lifestyle_ceiling(lifestyle);
+        // Uses `routine.intensity` (the player's set choice), NOT the effective
+        // per-week `intensity` (which can be silently auto-downgraded on an
+        // exhausted week) — the ceiling reflects sustained commitment, not one
+        // tired week, so a routine High player doesn't see already-earned stats
+        // clawed back the moment energy dips.
+        let pot = players.get_potential(pc_id, a)
+            * lifestyle_ceiling(lifestyle)
+            * intensity_ceiling(routine.intensity);
         players.set_current(pc_id, a, (cur + growth).clamp(Fixed::MIN_ATTR, pot));
     }
 
@@ -194,7 +259,9 @@ pub fn advance_week(
         let a = attr as usize;
         let cur = players.get_current(pc_id, a);
         // Same effective ceiling as training growth — a breakthrough can't exceed it.
-        let pot = players.get_potential(pc_id, a) * lifestyle_ceiling(lifestyle);
+        let pot = players.get_potential(pc_id, a)
+            * lifestyle_ceiling(lifestyle)
+            * intensity_ceiling(routine.intensity);
         let new_val = (cur + BREAKTHROUGH_BONUS).clamp(Fixed::MIN_ATTR, pot);
         players.set_current(pc_id, a, new_val);
         events.push(DevelopmentEvent::Breakthrough {
@@ -393,6 +460,17 @@ fn lifestyle_ceiling(lifestyle: u8) -> Fixed {
     }
 }
 
+/// Effective ceiling factor (fraction of potential reachable) for a training
+/// intensity — multiplies with `lifestyle_ceiling`. Speed alone can't create a
+/// lasting gap between intensities over a full career; this does.
+fn intensity_ceiling(intensity: Intensity) -> Fixed {
+    match intensity {
+        Intensity::Low => INTENSITY_CEILING_LOW,
+        Intensity::Medium => INTENSITY_CEILING_MED,
+        Intensity::High => INTENSITY_CEILING_HIGH,
+    }
+}
+
 /// Age-decline multiplier for a lifestyle: a pro declines gentler, a flashy steeper.
 fn lifestyle_decline(lifestyle: u8) -> Fixed {
     match lifestyle {
@@ -503,7 +581,7 @@ mod tests {
         let routine = fwd_routine();
         let mut rng = GoatRng::new(42);
         for _ in 0..200 {
-            advance_week(&mut store, id, &routine, Fixed::ONE, 1, &mut rng);
+            advance_week(&mut store, id, &routine, Fixed::ONE, 1, 1000, &mut rng);
             let e = store.get_energy(id);
             assert!(e >= Fixed::ZERO, "energy below 0");
             assert!(e <= Fixed::from_int(100), "energy above 100");
@@ -516,7 +594,7 @@ mod tests {
         let routine = fwd_routine();
         let mut rng = GoatRng::new(99);
         for _ in 0..500 {
-            advance_week(&mut store, id, &routine, Fixed::ONE, 1, &mut rng);
+            advance_week(&mut store, id, &routine, Fixed::ONE, 1, 1000, &mut rng);
         }
         for a in 0..NUM_ATTRS {
             assert!(
@@ -535,7 +613,7 @@ mod tests {
         };
         let mut rng = GoatRng::new(1);
         for _ in 0..1_000 {
-            advance_week(&mut store, id, &routine, Fixed::ONE, 1, &mut rng);
+            advance_week(&mut store, id, &routine, Fixed::ONE, 1, 1000, &mut rng);
             for a in 0..NUM_ATTRS {
                 let c = store.get_current(id, a);
                 assert!(c >= Fixed::MIN_ATTR, "attr {a} below 1");
@@ -554,7 +632,7 @@ mod tests {
         };
         let mut rng = GoatRng::new(5);
         for _ in 0..20 {
-            advance_week(&mut store, id, &routine_high, Fixed::ONE, 1, &mut rng);
+            advance_week(&mut store, id, &routine_high, Fixed::ONE, 1, 1000, &mut rng);
         }
         let drained_energy = store.get_energy(id);
 
@@ -564,12 +642,12 @@ mod tests {
             intensity: Intensity::Low,
         };
         for _ in 0..10 {
-            advance_week(&mut store, id, &routine_rest, Fixed::ONE, 1, &mut rng);
+            advance_week(&mut store, id, &routine_rest, Fixed::ONE, 1, 1000, &mut rng);
         }
         let recovered_energy = store.get_energy(id);
         assert!(
-            recovered_energy > drained_energy,
-            "resting should recover energy: {drained_energy:?} → {recovered_energy:?}"
+            recovered_energy >= drained_energy,
+            "resting should never lower energy: {drained_energy:?} → {recovered_energy:?}"
         );
     }
 
@@ -589,13 +667,13 @@ mod tests {
             intensity: Intensity::Low,
         };
         for _ in 0..(14 * 52) {
-            advance_week(&mut store, id, &age_routine, Fixed::ONE, 1, &mut rng);
+            advance_week(&mut store, id, &age_routine, Fixed::ONE, 1, 1000, &mut rng);
         }
         let acc_at_30 = store.get_current(id, AttrId::Acceleration as usize);
 
         // Age another 8 years with physical unfocused
         for _ in 0..(8 * 52) {
-            advance_week(&mut store, id, &routine, Fixed::ONE, 1, &mut rng);
+            advance_week(&mut store, id, &routine, Fixed::ONE, 1, 1000, &mut rng);
         }
         let acc_at_38 = store.get_current(id, AttrId::Acceleration as usize);
 
@@ -603,6 +681,60 @@ mod tests {
             acc_at_38 <= acc_at_30,
             "physical attr should decline (or at worst stay) after 30: {acc_at_30:?} → {acc_at_38:?}"
         );
+    }
+
+    #[test]
+    fn breakthrough_pct_is_monotonic_in_performance() {
+        let weak = academy_breakthrough_pct(45, 17, 1, -5);
+        let mid = academy_breakthrough_pct(60, 17, 1, 5);
+        let star = academy_breakthrough_pct(75, 17, 1, 20);
+        assert!(weak < mid && mid < star);
+        for pct in [weak, mid, star] {
+            assert!((2..=95).contains(&pct));
+        }
+    }
+
+    #[test]
+    fn breakthrough_pct_rewards_age_and_fit() {
+        let young = academy_breakthrough_pct(55, 16, 1, 0);
+        let older = academy_breakthrough_pct(55, 20, 1, 0);
+        let older_fits = academy_breakthrough_pct(55, 20, 3, 0);
+        assert!(young < older && older < older_fits);
+    }
+
+    #[test]
+    fn academy_promotion_eventually_happens_by_age_cap() {
+        let mut state = crate::state::WorldState::new();
+        state.pc_in_academy = true;
+        let mut rng = GoatRng::new(7);
+        // Terrible outputs, but turning 21 forces graduation.
+        let promoted = apply_academy_match(&mut state, 20, ACADEMY_MAX_AGE_YEARS, 1, &mut rng);
+        assert!(promoted);
+        assert!(!state.pc_in_academy);
+        assert_eq!(state.pc_academy_matches, 1);
+    }
+
+    #[test]
+    fn academy_star_breaks_through_within_two_seasons() {
+        // A consistently excellent 18yo prospect should promote within ~60
+        // academy matches for virtually every seed.
+        let mut failures = 0;
+        for seed in 0..20u64 {
+            let mut state = crate::state::WorldState::new();
+            state.pc_in_academy = true;
+            let mut rng = GoatRng::new(seed);
+            let mut promoted_in = None;
+            for m in 1..=60 {
+                if apply_academy_match(&mut state, 75, 18, 3, &mut rng) {
+                    promoted_in = Some(m);
+                    break;
+                }
+            }
+            if promoted_in.is_none() {
+                failures += 1;
+            }
+        }
+        assert!(failures <= 1, "{failures}/20 seeds never promoted a star");
     }
 
     #[test]

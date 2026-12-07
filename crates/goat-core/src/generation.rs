@@ -7,6 +7,7 @@ use goat_fixed::Fixed;
 use goat_rng::{GoatRng, RngSource};
 
 use crate::attrs::{AgeCurveArchetype, ATTR_ARCHETYPES, NUM_ATTRS};
+use crate::derive::ovr;
 use crate::player::PlayerView;
 use crate::positions::{PrimaryPosition, POSITION_WEIGHT_TABLE};
 use crate::roles::{
@@ -14,9 +15,10 @@ use crate::roles::{
 };
 use crate::tactical_identity::TacticalIdentity;
 use crate::tuning::{
-    CEILING_MAX, CEILING_MIN, DURABILITY_SALT, DURABILITY_X10_MAX, DURABILITY_X10_MIN,
-    IMP_BASE_PCT, KEY_BASE_PCT, MENTAL_START_PCT, NOISE_SALT, NOISE_WIDTH_PER_SPIKE,
-    NONE_POT_ABS_LOW, NONE_POT_HIGH_PCT, PHYSICAL_START_PCT, SEC_BASE_PCT, TECHNICAL_START_PCT,
+    CEILING_MAX, CEILING_MIN, DEBUT_OVR_CAP, DURABILITY_SALT, DURABILITY_X10_MAX,
+    DURABILITY_X10_MIN, IMP_BASE_PCT, KEY_BASE_PCT, MENTAL_START_PCT, NOISE_SALT,
+    NOISE_WIDTH_PER_SPIKE, NONE_POT_ABS_LOW, NONE_POT_HIGH_PCT, PHYSICAL_START_PCT, SEC_BASE_PCT,
+    TECHNICAL_START_PCT,
 };
 
 /// Choices the player makes at career-creation time (bible §4).
@@ -90,10 +92,31 @@ pub fn generate_player_biased(
     choices: &CreationChoices,
     tactical_identity: Option<&TacticalIdentity>,
 ) -> PlayerView {
+    generate_player_biased_with_ceiling(seed, choices, tactical_identity, None)
+}
+
+/// `generate_player_biased` with an optional externally-decided ceiling.
+///
+/// Used by `Population::promote` (lazy-promote, bible §245): a background player's
+/// headline `potential_ovr` was already rolled at genesis/intake via
+/// `roll_potential_ovr` (anchored to club strength, ~2% outliers) and the batch sim
+/// has been aging him against THAT number ever since — so promotion must honour it,
+/// not re-roll a fresh (and previously always-99) ceiling. The PC path passes `None`
+/// and keeps the lottery.
+///
+/// The ceiling draw is always consumed even when overridden, so every downstream
+/// roll (spikiness, role DNA) stays at the same stream position as before.
+pub fn generate_player_biased_with_ceiling(
+    seed: u64,
+    choices: &CreationChoices,
+    tactical_identity: Option<&TacticalIdentity>,
+    ceiling_override: Option<u8>,
+) -> PlayerView {
     let mut rng = GoatRng::new(seed);
 
     // Step 1 — ceiling (talent band)
-    let ceiling = rng.next_range_u8(CEILING_MIN, CEILING_MAX);
+    let rolled_ceiling = rng.next_range_u8(CEILING_MIN, CEILING_MAX);
+    let ceiling = ceiling_override.unwrap_or(rolled_ceiling);
 
     // Step 2 — spikiness: 1=even, 2=varied, 3=spiky specialist (C.5)
     let spikiness = rng.next_range_u8(1, 3) as i32;
@@ -113,8 +136,16 @@ pub fn generate_player_biased(
     let potential =
         roll_potentials_biased(seed, ceiling, spikiness, primary_pos, tactical_identity);
 
-    // Step 5 — starting current values
-    let current = derive_starting_current(&potential);
+    // Step 5 — starting current values, capped so debut OVR never exceeds
+    // DEBUT_OVR_CAP regardless of talent ceiling.
+    let mut current = derive_starting_current(&potential);
+    let debut_ovr = ovr(&current, primary_pos);
+    if debut_ovr > DEBUT_OVR_CAP {
+        let scale = DEBUT_OVR_CAP / debut_ovr;
+        for a in current.iter_mut() {
+            *a = (*a * scale).clamp_attr();
+        }
+    }
 
     // Step 6 — familiarity seeding. A chosen role is Natural by definition and
     // seeds its own family at Competent (the family is derived FROM the role via
@@ -274,7 +305,19 @@ fn roll_potentials_biased(
             0
         };
 
-        let val = (base + noise + nudge).clamp(1, 99);
+        // Weighted attrs (KEY/IMP/SEC) must not spill noise past the player's own
+        // ceiling — previously invisible because ceiling was always 99 (talent
+        // lottery pinned at max), so clamp(1,99) and clamp(1,ceiling) were the same
+        // thing. Restoring the lottery (CEILING_MIN < 99) exposed it: noise could
+        // push a KEY attr's potential above the ceiling it's supposed to be a % of.
+        // Zero-weight attrs keep their absolute NONE_POT_ABS_LOW floor, which is
+        // intentionally allowed to exceed a low ceiling (baseline stats outside a
+        // player's specialty aren't gated by his talent band).
+        let val = if w > 0 {
+            (base + noise + nudge).clamp(1, ceiling as i32)
+        } else {
+            base.clamp(1, 99)
+        };
         potential[i] = Fixed::from_int(val);
     }
     potential

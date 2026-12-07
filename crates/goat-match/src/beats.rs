@@ -1,25 +1,31 @@
-//! Beat data model.
+//! Beat data model for the Match Flow engine.
 //!
-//! A beat = situation → choices → contest → ripple.
-//!
-//! `Beat` / `BeatChoice` / `Outcome` are the legacy static-library types (still used by
-//! `B_RECKLESS_CHALLENGE` and the TUI library path).
-//!
-//! `GeneratedBeat` / `GeneratedChoice` / `GeneratedOutcome` are the owned equivalents
-//! assembled at match-start from the JSON beat library.
+//! A beat = commentary situation → choice → contest → outcome, where the outcome
+//! carries the match-flow transitions (possession / zone / momentum / chain) that
+//! drive the next tick. All types here are assembled at runtime from the JSON
+//! pools in `beats_data`.
 
 use goat_core::attrs::AttrId;
+use goat_core::roles::PitchZone;
 
-// ── Phase of play ─────────────────────────────────────────────────────────────
+// ── Possession ────────────────────────────────────────────────────────────────
 
+/// Which side holds the ball on this tick of the match flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchPhase {
-    OpenPlayAttack,
-    OpenPlayDefend,
-    OneOnOne,
-    SetPiece,
-    Positioning,
-    KeyMoment,
+pub enum Possession {
+    /// The PC's team.
+    Own,
+    /// The opposition.
+    Opp,
+}
+
+impl Possession {
+    pub fn flip(self) -> Self {
+        match self {
+            Possession::Own => Possession::Opp,
+            Possession::Opp => Possession::Own,
+        }
+    }
 }
 
 // ── Discipline events ─────────────────────────────────────────────────────────
@@ -44,6 +50,27 @@ pub enum ScoreEvent {
     GoalAgainst,
 }
 
+// ── Goal credits (PA2 M3) ─────────────────────────────────────────────────────
+
+/// Who a goal is attributed to. `Npc(None)` = a named squad player whose
+/// population identity is unknown (stub sheets in harnesses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalActor {
+    Pc,
+    Npc(Option<u32>),
+}
+
+/// Attribution of one scored goal — pure bookkeeping derived from draws the
+/// commentary already makes (adding this never touches the RNG stream, so the
+/// match flow is unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoalCredit {
+    pub event: ScoreEvent,
+    pub scorer: GoalActor,
+    /// `Some(Pc)` when the PC's delivery was finished by a teammate.
+    pub assist: Option<GoalActor>,
+}
+
 // ── Headspace delta ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -53,52 +80,7 @@ pub struct HeadspaceDelta {
     pub flow: i8,
 }
 
-// ── Beat outcome ──────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy)]
-pub struct Outcome {
-    /// Short flavor text describing what happened (max ~80 chars).
-    pub text: &'static str,
-    /// Next beat to fire. `None` = let the selector pick the next situation.
-    pub next: Option<usize>,
-    /// Change to the player's output score (−20 to +20 per beat).
-    pub output_delta: i16,
-    pub headspace: HeadspaceDelta,
-    pub score_event: Option<ScoreEvent>,
-    /// Extra stamina cost beyond the base per-beat drain.
-    pub stamina_cost: u8,
-}
-
-// ── Beat choice ───────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy)]
-pub struct BeatChoice {
-    /// What the player sees as the choice option.
-    pub text: &'static str,
-    /// The primary attribute checked in the contest.
-    pub primary: AttrId,
-    /// Base difficulty (1–99). Adjusted at runtime by match context.
-    pub difficulty: u8,
-    pub success: Outcome,
-    pub failure: Outcome,
-}
-
-// ── Beat ─────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy)]
-pub struct Beat {
-    /// Index into `BEATS` — must equal position in the array.
-    pub id: usize,
-    pub phase: MatchPhase,
-    /// Selector weights by match period [Early 0–29, Mid 30–59, Late 60–90].
-    /// Higher = more likely to be picked in that period.
-    pub phase_bias: [u8; 3],
-    /// Narrative setup text (1–3 sentences) presented to the player.
-    pub setup: &'static str,
-    pub choices: &'static [BeatChoice],
-}
-
-// ── Generated (owned) equivalents — assembled at match-start from JSON data ──
+// ── Generated beat types (assembled at runtime from the JSON pools) ───────────
 
 #[derive(Debug, Clone)]
 pub struct GeneratedOutcome {
@@ -107,23 +89,45 @@ pub struct GeneratedOutcome {
     pub headspace: HeadspaceDelta,
     pub score_event: Option<ScoreEvent>,
     pub stamina_cost: u8,
-    /// Situation id to chain into next (overrides random pick).
-    pub next_situation: Option<String>,
+    /// Momentum swing applied to the match flow (clamped to ±100 total).
+    pub momentum_delta: i8,
+    /// Possession after this beat. `None` = unchanged.
+    pub possession_to: Option<Possession>,
+    /// Where the ball moves after this beat. `None` = unchanged.
+    pub zone_to: Option<PitchZone>,
+    /// Immediately auto-resolve a follow-up beat on this side (chain cap applies).
+    pub chain: Option<Possession>,
 }
 
 #[derive(Debug, Clone)]
 pub struct GeneratedChoice {
     pub text: String,
     pub primary: AttrId,
+    /// Effective difficulty after opponent-stat scaling (set when the beat is built).
     pub difficulty: u8,
+    /// Chance (per 100) this action draws a foul review.
+    pub foul_chance: u8,
+    /// True = any resulting card is for a serious offence.
+    pub foul_serious: bool,
     pub success: GeneratedOutcome,
     pub failure: GeneratedOutcome,
+    /// Goal attribution when the success/failure outcome carries a score event
+    /// (PA2 M3). Computed at beat-build time from the raw (pre-slot-fill) text.
+    pub success_credit: Option<GoalCredit>,
+    pub failure_credit: Option<GoalCredit>,
 }
 
 #[derive(Debug, Clone)]
 pub struct GeneratedBeat {
     pub situation_id: String,
-    pub phase: MatchPhase,
+    /// Commentary setup line presented to the player.
     pub setup: String,
+    pub zone: PitchZone,
+    pub side: Possession,
     pub choices: Vec<GeneratedChoice>,
+    /// Name of the opposition danger man when THIS beat's matchup is him
+    /// (strongest man in the matchup pool above the absolute bar —
+    /// `SquadSheet::danger_man_in`). Counter/recap only: computing it is a
+    /// deterministic scan that consumes no RNG, so it cannot perturb a match.
+    pub danger_man: Option<String>,
 }

@@ -69,13 +69,13 @@ fn run_scripted_in(input: &str, cwd: Option<&Path>) -> Option<String> {
 /// England, Premier League, first club, start. (Prompt order since the
 /// world-genesis scale-up: seed comes right after position, before nation.)
 fn new_game_england_premier_league() -> String {
-    "N\n\n1\n42\n1\n1\n1\nS\n".to_string()
+    "N\n\n1\n42\n1\n1\n1\nN\nS\n".to_string()
 }
 
 /// Same, but Brazil / second division / second club — the long-club-name case
 /// the task spec calls out explicitly (vs. the short England club names).
 fn new_game_brazil_division_two() -> String {
-    "N\n\n1\n42\n2\n2\n2\nS\n".to_string()
+    "N\n\n1\n42\n2\n2\n2\nN\nS\n".to_string()
 }
 
 /// True if every line in the `render_game_sheet` box (the persistent status
@@ -248,7 +248,7 @@ fn confirm_screen_blank_enter_reprompts_instead_of_discarding_character() {
     // Blank Enter at the S/R/Q confirm screen, then a real S — the character
     // must survive (game must actually start) rather than being silently
     // dropped back to the title screen.
-    let script = "N\n\n1\n42\n1\n1\n1\n\nS\nQ\nQ\n".to_string();
+    let script = "N\n\n1\n42\n1\n1\n1\nN\n\nS\nQ\nQ\n".to_string();
     let stdout = run_scripted(&script).expect("process should exit cleanly");
     assert!(
         stdout.contains("Please choose S, R, or Q."),
@@ -401,7 +401,11 @@ fn seed_save_at_season_end(dir: &std::path::Path) {
     state.season_round = ROUNDS_PER_SEASON as u32;
     state.pc_season_goals = 5;
     state.pc_season_matches = 10;
-    state.pc_season_output = 500;
+    // Avg output 30 (not 50): the merged offer gate scouts form+avg with ±8
+    // noise (goat_world::scout) — 50 could scout up to 58 and fire the
+    // interactive transfer window, consuming a scripted keypress; 30 can't
+    // clear the 55 bar even on a maximum upward read.
+    state.pc_season_output = 300;
     state.pc_wage_annual = 100;
     state.pc_contract_seasons_left = 2;
 
@@ -648,8 +652,11 @@ fn continue_break_week_elapses_without_a_keypress() {
     // Rounds 1–5 skipped: grid week 11 is a break week with no fixture. It must
     // elapse on its own — the next [C] trains the NEXT match week exactly once
     // and offers round 6; no round header ever reads Game Week 12.
+    // Post-merge the merged sim (durability trait + intensity ceilings) puts a
+    // scripted injury stop in this run — one extra [C]/defer pair rides through
+    // the event stop before the round-6 offer.
     let script = format!(
-        "{}{}K\nK\nK\nK\nK\nC\nX\nQ\n",
+        "{}{}K\nK\nK\nK\nK\nC\nX\nC\nX\nQ\n",
         new_game_reaching_menu(),
         through_pre_season()
     );

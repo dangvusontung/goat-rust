@@ -27,6 +27,19 @@ fn world_has_correct_size() {
     assert_eq!(ROUNDS_PER_SEASON, 38);
 }
 
+/// The local line's 50-nation structural world (`layout` + `worldgen`) — kept
+/// intact post-merge for the career tooling built on it.
+#[test]
+fn layout_world_has_correct_size() {
+    use goat_world::layout::{div_clubs, div_index, NATION_BRAZIL, NATION_ENGLAND, NUM_CLUBS};
+    assert_eq!(NUM_CLUBS, 2544);
+    assert_eq!(div_clubs(div_index(NATION_ENGLAND, 0)).len(), 16);
+    assert_eq!(div_clubs(div_index(NATION_ENGLAND, 1)).len(), 16);
+    assert_eq!(div_clubs(div_index(NATION_BRAZIL, 0)).len(), 16);
+    let w = goat_world::worldgen::generate_world(42);
+    assert_eq!(w.clubs.len(), NUM_CLUBS);
+}
+
 #[test]
 fn golden_fixture_count() {
     let world = WorldGenesis::generate(12345);
@@ -165,6 +178,7 @@ fn twenty_seasons_full_career_no_panic() {
             pc_club_idx: pc_club_id as u16,
             pc_div_idx: pc_div_idx as u8,
             facilities_mult: world.clubs[pc_club_id].facilities_mult(),
+            staff_mods: goat_world::staff::club_staff_mods(world.clubs[pc_club_id].strength),
             initial_table: Box::new([0u32; 100]),
         },
         &mut GoatRng::new(0),
@@ -334,6 +348,7 @@ fn five_headless_seasons_no_panic() {
             pc_club_idx: pc_club_id as u16,
             pc_div_idx: pc_div_idx as u8,
             facilities_mult: world.clubs[pc_club_id].facilities_mult(),
+            staff_mods: goat_world::staff::club_staff_mods(world.clubs[pc_club_id].strength),
             initial_table: Box::new([0u32; 100]),
         },
         &mut GoatRng::new(0),

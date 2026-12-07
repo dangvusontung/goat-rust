@@ -22,6 +22,7 @@ fn moment(
         setup_text: String::new(),
         outcome_text: String::new(),
         goal_event: resolved,
+        is_action: true,
         goals_for_before: before.0,
         goals_against_before: before.1,
         success_event,

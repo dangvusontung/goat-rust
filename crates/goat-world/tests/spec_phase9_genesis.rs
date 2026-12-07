@@ -32,6 +32,23 @@ fn genesis_fingerprint_is_stable() {
         genesis(7, &world7).fingerprint(),
         "different seeds must produce different populations"
     );
+    // RE-FROZEN at the PA2/origin-main merge (2026-09-25): the local line's frozen
+    // hex fingerprints (50-nation model) were superseded by invariant assertions when
+    // origin/main's WorldGenesis replaced both world models' consumers; these values
+    // re-pin the merged (WorldGenesis) genesis byte-for-byte, restoring the golden spine.
+    let golden: [(u64, u64); 3] = [
+        (1, 0xa956_e3a6_3401_2b52),
+        (7, 0x0a87_8ac4_dca5_eaa9),
+        (42, 0x49a0_0d34_c415_664a),
+    ];
+    for (seed, expected) in golden {
+        let world = WorldGenesis::generate(seed);
+        assert_eq!(
+            genesis(seed, &world).fingerprint(),
+            expected,
+            "genesis({seed}) fingerprint drifted — determinism break"
+        );
+    }
 }
 
 #[test]
@@ -61,6 +78,9 @@ fn batch_tick_world_fingerprint_is_stable() {
         run(11),
         "different seeds must produce different career fingerprints"
     );
+    // Re-frozen at the merge (see genesis_fingerprint_is_stable): 5-season career
+    // fingerprint pinned byte-for-byte on the merged WorldGenesis model.
+    assert_eq!(run(7), 0x90b7_504e_aa22_4f1f, "career fingerprint drifted");
 }
 
 /// The backfilled pre-history is a stable, derivable canon for a fixed seed.
@@ -77,6 +97,12 @@ fn history_fingerprint_is_stable() {
         backfill_history(7, 30, &world).fingerprint(),
         backfill_history(11, 30, &world2).fingerprint(),
         "different seeds must produce different history canons"
+    );
+    // Re-frozen at the merge (see genesis_fingerprint_is_stable).
+    assert_eq!(
+        backfill_history(7, 30, &world).fingerprint(),
+        0xb284_5b50_5a4d_8a80,
+        "history canon fingerprint drifted"
     );
 }
 

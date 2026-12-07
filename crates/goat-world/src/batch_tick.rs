@@ -12,6 +12,7 @@ use crate::season::Table;
 use crate::sim_team_match;
 use crate::world::{ClubId, WorldGenesis};
 use goat_rng::GoatRng;
+use std::collections::HashMap;
 
 /// League appearances credited to a regular (top-OVR) squad member per season.
 const SEASON_APPS_STARTER: u32 = 30;
@@ -189,6 +190,165 @@ pub fn batch_tick_season_with_match_points(
     }
 
     (results, tables, match_points)
+}
+
+/// Individual stats already credited by the deep-simmed orbit for one season
+/// (PA2 M3). When a division the PC played in is batch-ticked, each player's
+/// season apps/goals become the REMAINDER after his real orbit residue — no
+/// double counting, and the division's top scorer is the man who actually
+/// scored in the deep-simmed matches.
+#[derive(Debug, Clone, Default)]
+pub struct OrbitSeasonOverlay {
+    /// Divisions the PC played in this season (normally one; two across a
+    /// mid-season transfer).
+    pub divs: Vec<usize>,
+    /// pop_idx → orbit appearances this season (one per PC match started).
+    pub apps: HashMap<u32, u32>,
+    /// pop_idx → orbit goals this season.
+    pub goals: HashMap<u32, u32>,
+}
+
+impl OrbitSeasonOverlay {
+    fn covers(&self, div: usize) -> bool {
+        self.divs.contains(&div)
+    }
+    fn apps_of(&self, idx: usize) -> u32 {
+        self.apps.get(&(idx as u32)).copied().unwrap_or(0)
+    }
+    fn goals_of(&self, idx: usize) -> u32 {
+        self.goals.get(&(idx as u32)).copied().unwrap_or(0)
+    }
+}
+
+/// Orbit-aware sibling of `batch_tick_season` (PA2 M3 — same zero-ripple
+/// pattern as `batch_tick_season_with_match_points`): divisions listed in
+/// `orbit` credit each player only the REMAINDER of his season apps/goal share
+/// after his real deep-simmed residue, and the top-scorer race counts orbit
+/// goals — the division's scoring chart reflects what actually happened in the
+/// PC's matches. Youth intake is NOT run here (unlike the local line's
+/// original): callers route replenishment through `population::apply_youth_intake`.
+pub fn batch_tick_season_orbit(
+    pop: &mut Population,
+    world: &WorldGenesis,
+    league_clubs: &[Vec<ClubId>],
+    world_seed: u64,
+    season: u32,
+    elapsed_weeks: u32,
+    orbit: Option<&OrbitSeasonOverlay>,
+) -> Vec<SeasonResult> {
+    let squads = squads_by_club(pop, world.clubs.len());
+    let strengths: Vec<u8> = (0..world.clubs.len())
+        .map(|c| pop.live_strength_from_squad(&squads[c], elapsed_weeks))
+        .collect();
+
+    let mut results = Vec::with_capacity(world.leagues.len());
+
+    for (div, div_clubs) in league_clubs.iter().enumerate() {
+        let orbit_div = orbit.is_some_and(|o| o.covers(div));
+        // Resolve the division season via the shared fixture + match machinery.
+        let mut table = Table::new(div_clubs);
+        let mut rng = GoatRng::new(world_seed ^ ((season as u64) << 20) ^ (div as u64));
+        for round in 0..ROUNDS_PER_SEASON {
+            for f in round_fixtures(world_seed, season, div, div_clubs, round) {
+                let (gf, ga) = sim_team_match(strengths[f.home], strengths[f.away], &mut rng);
+                table.apply_result(f.home, f.away, gf, ga);
+            }
+        }
+
+        let sorted = table.sorted();
+        let champion_club = sorted[0].club_id;
+
+        // Per club: appearances, titles, and a share of the club's season goals.
+        let mut div_top_idx = squads[div_clubs[0]].first().copied().unwrap_or(0);
+        let mut div_top_goals = 0u32;
+
+        for entry in &sorted {
+            let club = entry.club_id;
+            let squad = &squads[club];
+            if squad.is_empty() {
+                continue;
+            }
+
+            // Appearances: top-OVR members start, the rest are fringe. Orbit
+            // divisions credit only what the deep sim did NOT already record.
+            let mut by_ovr: Vec<usize> = squad.clone();
+            by_ovr.sort_by_key(|&i| std::cmp::Reverse(pop.current_ovr(i, elapsed_weeks)));
+            for (rank, &idx) in by_ovr.iter().enumerate() {
+                if pop.is_retired(idx, elapsed_weeks) {
+                    continue;
+                }
+                let season_apps = if rank < STARTERS_PER_CLUB {
+                    SEASON_APPS_STARTER
+                } else {
+                    SEASON_APPS_FRINGE
+                };
+                let remainder = if orbit_div {
+                    season_apps.saturating_sub(orbit.map_or(0, |o| o.apps_of(idx)))
+                } else {
+                    season_apps
+                };
+                pop.career_apps[idx] += remainder;
+                if club == champion_club {
+                    pop.career_titles[idx] += 1;
+                }
+            }
+
+            // Goals: share the club's GF across the squad by position weight × current OVR.
+            // Orbit divisions scale the share down to the UNRECORDED matches only:
+            // a player whose orbit apps already cover his whole season quota has
+            // no phantom fixtures left to score in — his real goals stand alone.
+            let total_w: u32 = squad
+                .iter()
+                .filter(|&&i| !pop.is_retired(i, elapsed_weeks))
+                .map(|&i| {
+                    goal_weight_x10(pop.position[i]) * pop.current_ovr(i, elapsed_weeks) as u32
+                })
+                .sum();
+            if total_w == 0 {
+                continue;
+            }
+            // Starter/fringe quota per player (same ranking as the apps pass).
+            for &idx in squad {
+                if pop.is_retired(idx, elapsed_weeks) {
+                    continue;
+                }
+                let rank = by_ovr.iter().position(|&i| i == idx).unwrap_or(usize::MAX);
+                let season_apps = if rank < STARTERS_PER_CLUB {
+                    SEASON_APPS_STARTER
+                } else {
+                    SEASON_APPS_FRINGE
+                };
+                let w =
+                    goal_weight_x10(pop.position[idx]) * pop.current_ovr(idx, elapsed_weeks) as u32;
+                let share = entry.gf * w / total_w;
+                let (remainder_apps, orbit_goals) = if orbit_div {
+                    (
+                        season_apps.saturating_sub(orbit.map_or(0, |o| o.apps_of(idx))),
+                        orbit.map_or(0, |o| o.goals_of(idx)),
+                    )
+                } else {
+                    (season_apps, 0)
+                };
+                let remainder_goals = share * remainder_apps / season_apps.max(1);
+                pop.career_goals[idx] += remainder_goals;
+                // The scoring chart sees the real total: orbit goals + remainder.
+                let season_goals = orbit_goals + remainder_goals;
+                if season_goals > div_top_goals {
+                    div_top_goals = season_goals;
+                    div_top_idx = idx;
+                }
+            }
+        }
+
+        results.push(SeasonResult {
+            division: div,
+            champion_club,
+            top_scorer_idx: div_top_idx,
+            top_scorer_goals: div_top_goals,
+        });
+    }
+
+    results
 }
 
 #[cfg(test)]

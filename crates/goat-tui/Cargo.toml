@@ -12,6 +12,14 @@ name = "career-sim"
 path = "src/career_sim.rs"
 
 [[bin]]
+name = "match-batch"
+path = "src/match_batch.rs"
+
+[[bin]]
+name = "career-batch"
+path = "src/career_batch.rs"
+
+[[bin]]
 name = "bl3-sim"
 path = "src/bl3_sim.rs"
 

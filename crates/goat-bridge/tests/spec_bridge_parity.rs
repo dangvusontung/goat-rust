@@ -236,6 +236,7 @@ fn direct_new_game_with_role(
             pc_club_idx: club_id as u16,
             pc_div_idx: div_idx as u8,
             facilities_mult: club.facilities_mult(),
+            staff_mods: goat_world::staff::club_staff_mods(club.strength),
             initial_table: Box::new([0u32; 100]),
         },
         &mut GoatRng::new(0),

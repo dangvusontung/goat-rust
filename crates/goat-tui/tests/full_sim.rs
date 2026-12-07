@@ -32,6 +32,11 @@ use goat_world::{
 
 const BEATS_JSON: &str = include_str!("../../../beats.json");
 
+/// `MatchSetup::opp_name` is `&'static str`, but generated club names are
+/// owned `String`s. Leak one copy per match — test processes are short-lived.
+fn static_name(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
 // First nation's top tier / second tier — analogous to the old hardcoded
 // DIV_ENG_TOP/DIV_ENG_SEC constants (league ids are nation-major, tier-minor per
 // `WorldGenesis::generate`, so nation 0's tiers are leagues 0 and 1).
@@ -89,6 +94,7 @@ fn make_state(seed: u64, position: Position, div_idx: usize) -> WorldState {
             pc_club_idx: pc_club_id as u16,
             pc_div_idx: div_idx as u8,
             facilities_mult: club.facilities_mult(),
+            staff_mods: goat_world::staff::club_staff_mods(club.strength),
             initial_table: Box::new([0u32; 100]),
         },
         &mut GoatRng::new(0),
@@ -220,9 +226,17 @@ fn run_one_season(mut state: WorldState, position: Position, beat_lib: &BeatLibr
                     player_role: role_for_position(position),
                     player_attrs: view.current,
                     player_familiarity: view.familiarity,
-                    own_strength: world.clubs[pc_club_id].strength,
-                    opp_strength: opp.strength,
-                    opp_name: opp.name.clone(),
+                    own_profile: goat_core::tactical::TacticalProfile::derive(
+                        world.clubs[pc_club_id].strength,
+                        pc_club_id as u32,
+                        seed,
+                    ),
+                    opp_profile: goat_core::tactical::TacticalProfile::derive(
+                        opp.strength,
+                        opp_club_id as u32,
+                        seed,
+                    ),
+                    opp_name: static_name(&opp.name),
                     form: state.pc_form,
                     player_aggression: view.current[AttrId::Aggression as usize]
                         .to_int()
@@ -230,6 +244,18 @@ fn run_one_season(mut state: WorldState, position: Position, beat_lib: &BeatLibr
                     ref_personality,
                     dirty_rep: state.pc_discipline_rep,
                     player_traits: PlayerTraits::default(),
+                    staff_mods: goat_core::staff::StaffMods::NEUTRAL,
+                    own_squad: goat_match::squad::SquadSheet::stub(
+                        world.clubs[pc_club_id].strength,
+                        match_seed ^ 0x5A05_0001,
+                        (4, 3, 3),
+                    ),
+                    opp_squad: goat_match::squad::SquadSheet::stub(
+                        opp.strength,
+                        match_seed ^ 0x5A05_0002,
+                        (4, 3, 3),
+                    ),
+                    sub_context: None,
                 };
 
                 let result = auto_play_match(beat_lib, setup, &mut GoatRng::new(match_seed));

@@ -181,12 +181,19 @@ impl Action {
             } else {
                 0
             },
-            next_situation: None,
+            momentum_delta: 0,
+            possession_to: None,
+            zone_to: None,
+            chain: None,
         };
         GeneratedChoice {
             text: text.into(),
             primary,
             difficulty,
+            foul_chance: 0,
+            foul_serious: false,
+            success_credit: None,
+            failure_credit: None,
             success: outcome(true),
             failure: outcome(false),
         }
@@ -271,12 +278,22 @@ impl Pitch {
     }
 }
 
-fn offer(ms: &mut ActiveMatchState, id: &str, phase: MatchPhase, cue: &str, actions: Vec<Action>) {
+fn offer(ms: &mut ActiveMatchState, id: &str, cue: &str, actions: Vec<Action>) {
     let p = ms.live.as_mut().unwrap();
     let location = ["our box", "our half", "midfield", "their half", "their box"][p.zone as usize];
     ms.beats.push(GeneratedBeat {
         situation_id: id.into(),
-        phase,
+        zone: match p.zone {
+            0 | 1 => PitchZone::Defense,
+            2 => PitchZone::Midfield,
+            _ => PitchZone::AttackCentral,
+        },
+        side: if p.own {
+            Possession::Own
+        } else {
+            Possession::Opp
+        },
+        danger_man: None,
         setup: format!("{location} · {cue}"),
         choices: actions.iter().map(|a| a.choice(p)).collect(),
     });
@@ -299,7 +316,7 @@ fn clash(ms: &mut ActiveMatchState) {
     } else {
         "Your teammate is about to shove back. You're within reach."
     };
-    offer(ms, "clash", MatchPhase::KeyMoment, cue, actions);
+    offer(ms, "clash", cue, actions);
 }
 fn ball(ms: &mut ActiveMatchState, rng: &mut impl RngSource) {
     let p = ms.live.as_ref().unwrap();
@@ -321,7 +338,7 @@ fn ball(ms: &mut ActiveMatchState, rng: &mut impl RngSource) {
             "The marker stands square. There's room inside."
         }
     };
-    offer(ms, "ball", MatchPhase::OpenPlayAttack, cue, actions);
+    offer(ms, "ball", cue, actions);
 }
 fn chance(rng: &mut impl RngSource, p: i32) -> bool {
     (rng.next_range_u64(0, 99) as i32) < p
@@ -333,8 +350,9 @@ pub(super) fn resume(ms: &mut ActiveMatchState, rng: &mut impl RngSource) {
         PositionFamily::Midfielder => 2,
         PositionFamily::Forward => 3,
     };
-    let edge = (i32::from(ms.setup.own_strength) - i32::from(ms.setup.opp_strength)) / 4
-        - if ms.red_card { 10 } else { 0 };
+    let edge =
+        (i32::from(ms.setup.own_profile.midfield) - i32::from(ms.setup.opp_profile.midfield)) / 4
+            - if ms.red_card { 10 } else { 0 };
     loop {
         let p = ms.live.as_mut().unwrap();
         if p.minute == 90 {
@@ -364,7 +382,6 @@ pub(super) fn resume(ms: &mut ActiveMatchState, rng: &mut impl RngSource) {
                 offer(
                     ms,
                     "defend",
-                    MatchPhase::OpenPlayDefend,
                     "The carrier advances. A runner moves behind you.",
                     vec![Press, Cover],
                 );
@@ -372,7 +389,6 @@ pub(super) fn resume(ms: &mut ActiveMatchState, rng: &mut impl RngSource) {
                 offer(
                     ms,
                     "movement",
-                    MatchPhase::Positioning,
                     "Your teammate looks up. The marker steps forward.",
                     vec![Run, Support],
                 );
@@ -397,11 +413,18 @@ pub(super) fn resume(ms: &mut ActiveMatchState, rng: &mut impl RngSource) {
             let next = p.zone + if p.own { 1 } else { -1 };
             if !(0..=4).contains(&next) {
                 if chance(rng, 23 + advantage / 2) {
-                    if p.own {
-                        ms.goals_for += 1
+                    let event = if p.own {
+                        ms.goals_for += 1;
+                        ScoreEvent::GoalFor
                     } else {
-                        ms.goals_against += 1
-                    }
+                        ms.goals_against += 1;
+                        ScoreEvent::GoalAgainst
+                    };
+                    ms.goal_credits.push(GoalCredit {
+                        event,
+                        scorer: GoalActor::Npc(None),
+                        assist: None,
+                    });
                     p.zone = 2;
                 }
                 p.own = !p.own;
@@ -508,9 +531,13 @@ mod tests {
             player_role: RoleId::Trequartista,
             player_attrs: [Fixed::from_int(55); NUM_ATTRS],
             player_familiarity: [FamiliarityTier::Competent; NUM_ROLES],
-            own_strength: 50,
-            opp_strength: 50,
-            opp_name: "Visitors".into(),
+            own_profile: TacticalProfile::derive(50, 0, 0),
+            opp_profile: TacticalProfile::derive(50, 0, 0),
+            opp_name: "Visitors",
+            staff_mods: goat_core::staff::StaffMods::NEUTRAL,
+            own_squad: SquadSheet::stub(50, 1, (4, 3, 3)),
+            opp_squad: SquadSheet::stub(50, 2, (4, 3, 3)),
+            sub_context: None,
             form: Fixed::from_int(50),
             player_aggression: 50,
             ref_personality: RefPersonality::Balanced,
@@ -633,6 +660,14 @@ mod tests {
                     ms = advance_beat(ms, idx, &lib, &mut rng);
                 }
                 assert_eq!(ms.current_minute(), 90);
+                let result = ms.final_result.as_ref().unwrap();
+                assert_eq!(
+                    result.goal_credits.len() as u32,
+                    result.goals_for + result.goals_against
+                );
+                if !result.red_card {
+                    assert_eq!(result.minutes_played, 90);
+                }
                 ms
             };
             let ms = run();

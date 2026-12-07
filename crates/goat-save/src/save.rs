@@ -1,7 +1,8 @@
-//! Binary save format — big-endian, fixed-size fields, no external deps.
+//! Binary save format — little-endian, fixed-size fields, no external deps.
+//! (The header comment said "big-endian" for years; every field has always been LE.)
 //!
 //! Magic: b"GOAT" (4 bytes)
-//! Version: u32 (4 bytes)
+//! Version: u32 (4 bytes) — the LAYOUT version.
 //! Then all fields as little-endian primitives.
 
 use goat_core::{attrs::NUM_ATTRS, player::PlayerView, roles::NUM_ROLES, state::WorldState};
@@ -64,7 +65,31 @@ pub const MAGIC: &[u8; 4] = b"GOAT";
 /// from wall-clock once by the outer layer at new-game. One trailing u32;
 /// pre-19 saves default to 2025 (the old hardcoded BASE_CAREER_YEAR), keeping
 /// their displayed dates byte-identical.
-pub const VERSION: u32 = 19;
+/// v20+: adds `sim_version` — one trailing u32, pure tail-append. Pre-20 saves read
+/// it as 0, which mismatches the current SIM_VERSION and is refused on load (their
+/// sim behaviour predates the ceiling-lottery restore, so they are genuinely
+/// incompatible).
+/// v21+: (merge of the PA2/market/world line with origin/main) appends the local
+/// line's fields AFTER the v19 block and BEFORE the sim_version trailer:
+/// academy arc (`pc_in_academy`/`pc_academy_matches`/`pc_academy_hype`, Phase B),
+/// personal staff (`pc_personal_staff`, Phase C), manager relationship
+/// (`pc_manager_trust`/`pc_manager_favor`, PA2 M1.5), orbit individual residue
+/// (`orbit_records`, PA2 M3), and injury-return week (`pc_injury_return_week`,
+/// PA2 M4). Both parent lines tail-appended different fields under the same
+/// version numbers (local v8–v13 vs remote v8–v20), so neither parent's old
+/// saves are readable — pre-21 saves also fail the SIM_VERSION gate anyway.
+pub const VERSION: u32 = 21;
+
+/// The SIMULATION-BEHAVIOUR version — independent of the layout VERSION above.
+/// Bump this whenever a change alters sim outcomes without changing the binary layout
+/// (tuning constants, roll formulas, RNG consumption order). `VERSION` guards "can we
+/// parse these bytes"; `SIM_VERSION` guards "do these bytes still mean the same world".
+/// Without this guard a sim change with no layout change loads old saves *silently*
+/// into a differently-computed universe — the exact failure mode the design's
+/// save-versioning decision (decision list §3) exists to prevent.
+/// 1: ceiling-lottery restore (origin/main). 2: the PA2/origin-main merge —
+/// the merged tree's sim behaviour differs from both parents.
+pub const SIM_VERSION: u32 = 2;
 
 /// All the path-dependent data that must be persisted across save/load.
 #[derive(Debug, Clone)]
@@ -194,6 +219,20 @@ pub struct SaveData {
     /// Real-world year the career started (wall-clock, captured by the outer
     /// layer at new-game). Pre-19 saves default to 2025.
     pub career_base_year: u32,
+    // ── Phase B academy arc (v9+) ───────────────────────────────────────────
+    pub pc_in_academy: bool,
+    pub pc_academy_matches: u32,
+    pub pc_academy_hype: i32,
+    // ── Phase C personal staff (v10+): quality u8 + annual wage i64 per role ──
+    pub pc_personal_staff: [(u8, i64); 5],
+    // ── PA2 M1.5 manager relationship (v11+) ─────────────────────────────────
+    pub pc_manager_trust: i32,
+    pub pc_manager_favor: i32,
+    // ── PA2 M3 orbit individual residue (v12+) ───────────────────────────────
+    /// Append-only log of individual NPC stats from deep-simmed PC matches.
+    pub orbit_records: Vec<goat_core::state::OrbitMatchRecord>,
+    // ── PA2 M4 substitutions (v13+) ──────────────────────────────────────────
+    pub pc_injury_return_week: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -201,6 +240,12 @@ pub enum SaveError {
     Io(io::Error),
     BadMagic,
     BadVersion(u32),
+    /// The save parses fine but was written by an incompatible simulation —
+    /// its world would silently recompute differently. Refuse, don't migrate.
+    SimVersionMismatch {
+        found: u32,
+        expected: u32,
+    },
     Corrupt(&'static str),
 }
 
@@ -216,6 +261,10 @@ impl std::fmt::Display for SaveError {
             SaveError::Io(e) => write!(f, "IO error: {e}"),
             SaveError::BadMagic => write!(f, "not a GOAT save file"),
             SaveError::BadVersion(v) => write!(f, "unsupported save version {v}"),
+            SaveError::SimVersionMismatch { found, expected } => write!(
+                f,
+                "save was written by sim version {found}, this build runs sim version {expected} — the world would recompute differently; start a new career or use the older build"
+            ),
             SaveError::Corrupt(s) => write!(f, "corrupt save: {s}"),
         }
     }
@@ -317,6 +366,17 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_career_clutch_index: state.pc_career_clutch_index,
         pc_nation_membership: state.pc_nation_membership.clone(),
         career_base_year: state.career_base_year,
+        pc_in_academy: state.pc_in_academy,
+        pc_academy_matches: state.pc_academy_matches,
+        pc_academy_hype: state.pc_academy_hype,
+        pc_personal_staff: core::array::from_fn(|i| {
+            let s = state.pc_personal_staff[i];
+            (s.quality, s.wage_annual)
+        }),
+        pc_manager_trust: state.pc_manager_trust,
+        pc_manager_favor: state.pc_manager_favor,
+        orbit_records: state.orbit_records.clone(),
+        pc_injury_return_week: state.pc_injury_return_week,
     }
 }
 
@@ -544,6 +604,7 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     use goat_core::roles::FamiliarityTier;
     use goat_core::state::{lifestyle_tier_from_score, WorldState};
     use goat_core::week::{Intensity, Routine};
+    use goat_world::layout::facilities_mult;
 
     let club = &world.clubs[data.pc_club_idx as usize];
     let nationality = world.nation_name(club.nation).to_string();
@@ -609,7 +670,7 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.world_seed = data.world_seed;
     state.pc_club_idx = data.pc_club_idx;
     state.pc_div_idx = data.pc_div_idx;
-    state.pc_facilities_mult = club.facilities_mult();
+    state.pc_facilities_mult = facilities_mult(club.strength);
     state.season_number = data.season_number;
     state.season_round = data.season_round;
     state.pc_form = goat_fixed::Fixed::raw(data.pc_form);
@@ -685,6 +746,26 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_career_clutch_index = data.pc_career_clutch_index;
     state.pc_nation_membership = data.pc_nation_membership.clone();
     state.career_base_year = data.career_base_year;
+    state.pc_in_academy = data.pc_in_academy;
+    state.pc_academy_matches = data.pc_academy_matches;
+    state.pc_academy_hype = data.pc_academy_hype;
+    state.pc_manager_trust = data.pc_manager_trust;
+    state.pc_manager_favor = data.pc_manager_favor;
+    state.orbit_records = data.orbit_records.clone();
+    state.pc_injury_return_week = data.pc_injury_return_week;
+    for (i, &(q, w)) in data.pc_personal_staff.iter().enumerate() {
+        state.pc_personal_staff[i] = goat_core::staff::PersonalStaff {
+            quality: q,
+            wage_annual: w,
+        };
+    }
+    // Rebuild the merged staff bundle (club base was set from the save's club).
+    state.pc_club_staff_mods = goat_world::staff::club_staff_mods(club.strength);
+    state.pc_staff_mods = state
+        .pc_club_staff_mods
+        .best_of(goat_core::staff::personal_staff_mods(
+            &state.pc_personal_staff,
+        ));
 
     state
 }
@@ -825,12 +906,66 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
     }
     // v19+ — career base year (one trailing u32).
     push_u32(&mut v, d.career_base_year);
+    // v21+ (merge): local-line academy arc (Phase B)
+    v.push(u8::from(d.pc_in_academy));
+    push_u32(&mut v, d.pc_academy_matches);
+    push_i32(&mut v, d.pc_academy_hype);
+    // v21+ (merge): personal staff (Phase C)
+    for (q, w) in d.pc_personal_staff {
+        v.push(q);
+        push_u64(&mut v, w as u64);
+    }
+    // v21+ (merge): PA2 M1.5 manager relationship
+    push_i32(&mut v, d.pc_manager_trust);
+    push_i32(&mut v, d.pc_manager_favor);
+    // v21+ (merge): PA2 M3 orbit individual residue
+    push_u32(&mut v, d.orbit_records.len() as u32);
+    for rec in &d.orbit_records {
+        push_u32(&mut v, rec.season);
+        push_u32(&mut v, rec.round);
+        v.push(rec.div);
+        push_u32(&mut v, rec.credits.len() as u32);
+        for c in &rec.credits {
+            push_u32(&mut v, c.pop_idx);
+            v.push(c.goals);
+            v.push(c.assists);
+            v.push(c.result as u8);
+        }
+    }
+    // v21+ (merge): PA2 M4 substitutions (0 = None)
+    push_u32(&mut v, d.pc_injury_return_week.unwrap_or(0));
+    // v20+ — simulation-behaviour version (one trailing u32). Always the CURRENT
+    // constant on write; the guard lives in `from_bytes`.
+    push_u32(&mut v, SIM_VERSION);
     v
 }
 
 /// Deserialize from the raw byte format (no I/O) — the web/WASM counterpart of
 /// `to_bytes`, for clients that store save bytes themselves.
+///
+/// This is the GUARDED entry point: it enforces the `SIM_VERSION` check. Use
+/// `from_bytes_layout_only` only for layout-migration tests / future migration tooling.
 pub fn from_bytes(b: &[u8]) -> Result<SaveData, SaveError> {
+    let (data, sim_version) = parse(b)?;
+    if sim_version != SIM_VERSION {
+        return Err(SaveError::SimVersionMismatch {
+            found: sim_version,
+            expected: SIM_VERSION,
+        });
+    }
+    Ok(data)
+}
+
+/// Layout-migration parse WITHOUT the sim-version guard. Pre-v20 byte streams decode
+/// with sim_version = 0 and would be refused by `from_bytes`; this entry exists so the
+/// v8–v19 tail-append migration logic stays exercised by its round-trip tests.
+/// Never wire this into a load path players can reach.
+pub fn from_bytes_layout_only(b: &[u8]) -> Result<SaveData, SaveError> {
+    Ok(parse(b)?.0)
+}
+
+/// Inner parser: returns the data plus the save's sim_version (0 for pre-v20 layouts).
+fn parse(b: &[u8]) -> Result<(SaveData, u32), SaveError> {
     if b.len() < 8 {
         return Err(SaveError::Corrupt("too short"));
     }
@@ -1036,85 +1171,186 @@ pub fn from_bytes(b: &[u8]) -> Result<SaveData, SaveError> {
     // Career base year (v19+; default 2025 for older saves — the old hardcoded
     // BASE_CAREER_YEAR, so pre-v19 saves keep their displayed dates).
     let career_base_year = read_u32(b, &mut cur).unwrap_or(2025);
+    let (
+        pc_in_academy,
+        pc_academy_matches,
+        pc_academy_hype,
+        pc_personal_staff,
+        pc_manager_trust,
+        pc_manager_favor,
+        orbit_records,
+        pc_injury_return_week,
+    ) = if ver >= 21 {
+        // v21+ (merge): the local PA2 line's fields — gated explicitly so a ver==20
+        // save's sim_version trailer is not consumed by these reads.
+        // Academy arc (local Phase B)
+        let pc_in_academy = read_u8(b, &mut cur).unwrap_or(0) != 0;
+        let pc_academy_matches = read_u32(b, &mut cur).unwrap_or(0);
+        let pc_academy_hype = read_i32(b, &mut cur).unwrap_or(0);
+        // Personal staff (local Phase C)
+        let pc_personal_staff: [(u8, i64); 5] = core::array::from_fn(|_| {
+            let q = read_u8(b, &mut cur).unwrap_or(0);
+            let w = read_u64(b, &mut cur).unwrap_or(0) as i64;
+            (q, w)
+        });
+        // PA2 M1.5 manager relationship
+        let pc_manager_trust = read_i32(b, &mut cur).unwrap_or(50);
+        let pc_manager_favor = read_i32(b, &mut cur).unwrap_or(50);
+        // PA2 M3 orbit individual residue
+        let mut orbit_records = Vec::new();
+        if let Ok(n_records) = read_u32(b, &mut cur) {
+            for _ in 0..n_records {
+                let (Ok(season), Ok(round), Ok(div), Ok(n_credits)) = (
+                    read_u32(b, &mut cur),
+                    read_u32(b, &mut cur),
+                    read_u8(b, &mut cur),
+                    read_u32(b, &mut cur),
+                ) else {
+                    break;
+                };
+                let mut credits = Vec::with_capacity(n_credits as usize);
+                for _ in 0..n_credits {
+                    let (Ok(pop_idx), Ok(goals), Ok(assists), Ok(result)) = (
+                        read_u32(b, &mut cur),
+                        read_u8(b, &mut cur),
+                        read_u8(b, &mut cur),
+                        read_u8(b, &mut cur),
+                    ) else {
+                        break;
+                    };
+                    credits.push(goat_core::state::NpcMatchCredit {
+                        pop_idx,
+                        goals,
+                        assists,
+                        result: result as i8,
+                    });
+                }
+                orbit_records.push(goat_core::state::OrbitMatchRecord {
+                    season,
+                    round,
+                    div,
+                    credits,
+                });
+            }
+        }
+        // PA2 M4 substitutions (0 = None)
+        let pc_injury_return_week = match read_u32(b, &mut cur).unwrap_or(0) {
+            0 => None,
+            w => Some(w),
+        };
+        (
+            pc_in_academy,
+            pc_academy_matches,
+            pc_academy_hype,
+            pc_personal_staff,
+            pc_manager_trust,
+            pc_manager_favor,
+            orbit_records,
+            pc_injury_return_week,
+        )
+    } else {
+        (false, 0, 0, Default::default(), 50, 50, Vec::new(), None)
+    };
 
-    Ok(SaveData {
-        world_seed,
-        pc_name,
-        pc_position,
-        pc_nationality_idx,
-        pc_club_idx,
-        pc_div_idx,
-        pc_current_attrs,
-        pc_familiarity,
-        pc_familiarity_xp,
-        pc_age_weeks,
-        pc_energy,
-        pc_injury_weeks,
-        routine_attrs,
-        routine_intensity,
-        season_number,
-        season_round,
-        pc_form,
-        pc_season_goals,
-        pc_season_matches,
-        pc_season_output,
-        table_raw,
-        pc_yellow_cards_season,
-        pc_suspensions,
-        pc_discipline_rep,
-        pc_career_goals,
-        pc_career_matches,
-        pc_career_output_sum,
-        pc_best_season_avg_output,
-        pc_seasons_played,
-        pc_decisive_moments,
-        pc_player_of_year_wins,
-        pc_league_titles,
-        pc_clubs_served,
-        pc_longest_club_tenure,
-        pc_sporting_rep,
-        pc_club_fan_rep,
-        pc_contract_seasons_left,
-        pc_wage_annual,
-        pc_power_ladder,
-        pc_savings,
-        peer_blob,
-        pc_rival_idx,
-        pc_rival_declared_season,
-        pc_lifestyle,
-        pc_retired,
-        pc_week_training_done,
-        pc_epoch_day,
-        pc_business_value,
-        pc_bankrupt,
-        pc_dev_invest_level,
-        pc_marketability,
-        pc_sponsor_tier,
-        pc_relationships,
-        pc_character_rep,
-        pc_lifestyle_score,
-        pc_career_standout_matches,
-        pc_season_standout_matches,
-        pc_career_best_ovr,
-        pc_career_transfer_requests,
-        pc_season_transfer_requests,
-        pc_career_caps,
-        pc_season_caps,
-        pc_career_international_goals,
-        pc_season_international_goals,
-        club_budgets,
-        academy_boosts,
-        manager_blob,
-        club_manager,
-        free_agents,
-        pc_season_assists,
-        pc_career_assists,
-        pc_season_decisive_moments,
-        pc_season_clutch_index,
-        pc_career_clutch_index,
-        pc_nation_membership,
-        career_base_year,
-    })
+    // Sim-behaviour version (v20+). The field only EXISTS in v20+ layouts: for older
+    // layout tags the cursor isn't at the trailer, so we must not read there at all —
+    // a pre-20 save's sim_version is definitionally 0 (unknown/legacy semantics).
+    // The guard itself lives in `from_bytes` — this parser just surfaces the value.
+    let sim_version = if ver >= 20 {
+        read_u32(b, &mut cur).unwrap_or(0)
+    } else {
+        0
+    };
+
+    Ok((
+        SaveData {
+            world_seed,
+            pc_name,
+            pc_position,
+            pc_nationality_idx,
+            pc_club_idx,
+            pc_div_idx,
+            pc_current_attrs,
+            pc_familiarity,
+            pc_familiarity_xp,
+            pc_age_weeks,
+            pc_energy,
+            pc_injury_weeks,
+            routine_attrs,
+            routine_intensity,
+            season_number,
+            season_round,
+            pc_form,
+            pc_season_goals,
+            pc_season_matches,
+            pc_season_output,
+            table_raw,
+            pc_yellow_cards_season,
+            pc_suspensions,
+            pc_discipline_rep,
+            pc_career_goals,
+            pc_career_matches,
+            pc_career_output_sum,
+            pc_best_season_avg_output,
+            pc_seasons_played,
+            pc_decisive_moments,
+            pc_player_of_year_wins,
+            pc_league_titles,
+            pc_clubs_served,
+            pc_longest_club_tenure,
+            pc_sporting_rep,
+            pc_club_fan_rep,
+            pc_contract_seasons_left,
+            pc_wage_annual,
+            pc_power_ladder,
+            pc_savings,
+            peer_blob,
+            pc_rival_idx,
+            pc_rival_declared_season,
+            pc_lifestyle,
+            pc_retired,
+            pc_week_training_done,
+            pc_epoch_day,
+            pc_business_value,
+            pc_bankrupt,
+            pc_dev_invest_level,
+            pc_marketability,
+            pc_sponsor_tier,
+            pc_relationships,
+            pc_character_rep,
+            pc_lifestyle_score,
+            pc_career_standout_matches,
+            pc_season_standout_matches,
+            pc_career_best_ovr,
+            pc_career_transfer_requests,
+            pc_season_transfer_requests,
+            pc_career_caps,
+            pc_season_caps,
+            pc_career_international_goals,
+            pc_season_international_goals,
+            club_budgets,
+            academy_boosts,
+            manager_blob,
+            club_manager,
+            free_agents,
+            pc_season_assists,
+            pc_career_assists,
+            pc_season_decisive_moments,
+            pc_season_clutch_index,
+            pc_career_clutch_index,
+            pc_nation_membership,
+            career_base_year,
+            pc_in_academy,
+            pc_academy_matches,
+            pc_academy_hype,
+            pc_personal_staff,
+            pc_manager_trust,
+            pc_manager_favor,
+            orbit_records,
+            pc_injury_return_week,
+        },
+        sim_version,
+    ))
 }
 
 // ── Primitive helpers ─────────────────────────────────────────────────────────
