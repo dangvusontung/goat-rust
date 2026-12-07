@@ -110,6 +110,20 @@ fn save_load_restores_potentials_from_seed() {
 }
 
 #[test]
+fn legacy_nationality_uses_the_saved_club_country() {
+    let state = setup_state();
+    let view = state.players.snapshot(state.pc_player_id.unwrap());
+    let mut data = from_world_state(&state, &view);
+    data.pc_nationality_idx = 0;
+    let world = test_world();
+    let club = &world.clubs[data.pc_club_idx as usize];
+    assert_eq!(
+        to_world_state(&data, &world).pc_nationality,
+        world.nation_name(club.nation)
+    );
+}
+
+#[test]
 fn save_load_restores_season_state() {
     let state = setup_state();
     let pc_id = state.pc_player_id.unwrap();

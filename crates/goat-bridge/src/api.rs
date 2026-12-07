@@ -741,13 +741,42 @@ pub fn new_game(
     _lifestyle: u8,
     primary_role: Option<u8>,
 ) -> GoatGameState {
+    new_game_with_nationality(
+        player_name,
+        position,
+        club_id,
+        seed,
+        _lifestyle,
+        primary_role,
+        None,
+    )
+}
+
+pub fn list_nationalities() -> Vec<String> {
+    goat_world::names::NATIONS
+        .iter()
+        .map(|n| n.name.to_owned())
+        .collect()
+}
+
+pub fn new_game_with_nationality(
+    player_name: String,
+    position: u8,
+    club_id: u32,
+    seed: u64,
+    _lifestyle: u8,
+    primary_role: Option<u8>,
+    nationality: Option<String>,
+) -> GoatGameState {
     let club_id = club_id as usize;
     let world = get_world(seed);
     let club = &world.clubs[club_id];
 
     // Find which division this club belongs to.
     let div_idx = world.club_league(club_id);
-    let nationality = world.nation_name(club.nation).to_string();
+    let nationality = nationality
+        .filter(|name| goat_world::names::NATIONS.iter().any(|n| n.name == name))
+        .unwrap_or_else(|| world.nation_name(club.nation).to_string());
 
     let primary_position = PrimaryPosition::from_u8(position).unwrap_or(PrimaryPosition::ST);
 

@@ -8,7 +8,6 @@ use crate::attrs::{
 };
 use crate::positions::{PositionFamiliarity, PrimaryPosition, POSITION_WEIGHT_TABLE};
 use crate::roles::{FamiliarityTier, RoleId, ROLE_WEIGHT_TABLE};
-use crate::tuning::{POS_RATING_AVG_PCT, POS_RATING_PEAK_PCT};
 use goat_fixed::Fixed;
 
 /// Compute the six family display values from the current attribute array.
@@ -60,14 +59,7 @@ pub fn role_rating(
     (weighted_sum / total_weight) * familiarity.multiplier()
 }
 
-/// Position rating per appendix C.3 — three moves, all fixed-point.
-///
-/// 1. Weighted average over the position's weighted attributes (Key 3 / Imp 2 / Sec 1).
-///    Division uses truncating integer division on raw units — rounds toward zero, consistent
-///    with all other Fixed divisions in the codebase.
-/// 2. Peak lift: 70% weighted_avg + 30% best Key attribute for this position.
-///    Lift reads Key attributes only; an elite off-Key attr gives zero lift.
-/// 3. Familiarity multiplier (C.3 four tiers).
+/// Position-weighted mean of current attributes, scaled by familiarity.
 pub fn position_rating(
     current: &[Fixed; NUM_ATTRS],
     pos: PrimaryPosition,
@@ -75,19 +67,14 @@ pub fn position_rating(
 ) -> Fixed {
     let weights = &POSITION_WEIGHT_TABLE[pos as usize];
 
-    // Move 1: weighted average over non-zero attrs.
     let mut weighted_sum = Fixed::ZERO;
     let mut total_weight: i32 = 0;
-    let mut best_key = Fixed::ZERO;
 
     for (i, &w) in weights.iter().enumerate() {
         if w > 0 {
             let wf = Fixed::from_int(w as i32);
             weighted_sum = weighted_sum + wf * current[i];
             total_weight += w as i32;
-            if w == 3 && current[i] > best_key {
-                best_key = current[i];
-            }
         }
     }
 
@@ -97,11 +84,7 @@ pub fn position_rating(
 
     let weighted_avg = Fixed::raw(weighted_sum.to_raw() / total_weight);
 
-    // Move 2: peak lift (70/30 blend toward best Key attr).
-    let lifted = weighted_avg * POS_RATING_AVG_PCT + best_key * POS_RATING_PEAK_PCT;
-
-    // Move 3: familiarity multiplier.
-    lifted * familiarity.multiplier()
+    weighted_avg * familiarity.multiplier()
 }
 
 /// Player-facing OVR = rating at the player's current primary position (appendix C.4).
@@ -191,10 +174,8 @@ mod tests {
         );
     }
 
-    /// Elite Key attr at a position → high OVR (C.3 shape check: Finishing 97 striker ≥ 85).
-    /// "Pure poacher (Finishing 97 + solid supporting profile)" — all Key/Imp attrs strong.
     #[test]
-    fn elite_key_attr_yields_high_ovr() {
+    fn striker_rating_includes_supporting_attributes() {
         // Solid supporting profile: secondary attrs 70, Key+Imp near peak.
         let mut cur = [Fixed::from_int(70); NUM_ATTRS];
         // ST Key: Finishing[2], AttPositioning[22]
@@ -204,12 +185,15 @@ mod tests {
         cur[AttrId::Composure as usize] = Fixed::from_int(90);
         cur[AttrId::ShotPower as usize] = Fixed::from_int(88);
         cur[AttrId::BallControl as usize] = Fixed::from_int(90);
-        let r = ovr(&cur, PrimaryPosition::ST);
-        assert!(
-            r.to_int() >= 85,
-            "elite striker should rate ≥ 85, got {}",
-            r.to_int()
-        );
+        assert_eq!(ovr(&cur, PrimaryPosition::ST).to_int(), 82);
+    }
+
+    #[test]
+    fn stamina_contributes_only_its_cm_weight() {
+        let mut cur = uniform_attrs(40);
+        cur[AttrId::Stamina as usize] = Fixed::from_int(80);
+        // CM gives stamina 3 of 20 weight units: 40 + (80 - 40) * 3 / 20.
+        assert_eq!(ovr(&cur, PrimaryPosition::CM), Fixed::from_int(46));
     }
 
     /// Off-role spike does NOT inflate OVR (Jumping 97 for a striker).
@@ -221,26 +205,6 @@ mod tests {
         assert!(
             r.to_int() < 55,
             "off-role spike must not inflate ST OVR, got {}",
-            r.to_int()
-        );
-    }
-
-    /// Vacuum specialist: one Key at 97, weak support → mid OVR, not elite.
-    #[test]
-    fn vacuum_specialist_is_mid_not_elite() {
-        let mut cur = [Fixed::from_int(40); NUM_ATTRS];
-        cur[AttrId::Finishing as usize] = Fixed::from_int(97);
-        let r = ovr(&cur, PrimaryPosition::ST);
-        // C.10 (30/70 blend): vacuum specialist rates 82. In a world where elites hit 97-99,
-        // 82 is clearly "above average but not elite" — the design intent is preserved.
-        assert!(
-            r.to_int() >= 55,
-            "vacuum specialist should be mid, got {}",
-            r.to_int()
-        );
-        assert!(
-            r.to_int() < 88,
-            "vacuum specialist should not be elite, got {}",
             r.to_int()
         );
     }

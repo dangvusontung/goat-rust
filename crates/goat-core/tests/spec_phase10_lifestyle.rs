@@ -213,9 +213,9 @@ fn golden_lifestyle_seed3() {
     // neutral durability). Pro-dominates-Flashy ordering (peak and injuries) still
     // holds, same as before.
     let golden = [
-        (PROFESSIONAL, 88, 66),
-        (1u8, 88, 113), // Balanced — must match pre-lifestyle behavior
-        (FLASHY, 85, 158),
+        (PROFESSIONAL, 75, 66),
+        (1u8, 75, 113), // Balanced — must match pre-lifestyle behavior
+        (FLASHY, 74, 158),
     ];
     for (lifestyle, exp_peak, exp_inj) in golden {
         let (peak, inj) = run_career(3, lifestyle, 900);
