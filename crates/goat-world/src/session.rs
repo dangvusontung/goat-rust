@@ -89,41 +89,44 @@ impl SimulationSession {
     }
     /// V10 tiered replay: detailed scorelines are authoritative season inputs.
     pub fn population_deep(&mut self, state: &goat_core::state::WorldState) -> &Population {
+        let chronology = goat_core::chronology::Chronology::new(state.career_base_year);
+        if state
+            .competition_calendar
+            .as_ref()
+            .is_some_and(|cal| cal.market_enabled)
+            && self.retained.as_ref().is_some_and(|r| {
+                r.replay.applied_market_events()
+                    > crate::market::events_through(
+                        chronology,
+                        state.season_number,
+                        state.pc_epoch_day,
+                    )
+            })
+        {
+            self.clear();
+        }
         self.population_model(
             state.world_seed,
-            Some(goat_core::chronology::Chronology::new(
-                state.career_base_year,
-            )),
+            Some(chronology),
             state.season_number,
             &state.orbit_records,
             &state.npc_match_loads,
             Some(&state.deep_results),
             state.competition_calendar.as_ref(),
         );
-        if state.competition_calendar.is_some() {
+        if let Some(cal) = &state.competition_calendar {
             let r = self.retained.as_mut().unwrap();
-            let end = state
-                .chronology()
-                .unwrap()
-                .frame(state.season_number)
-                .end_day;
+            let end = chronology.frame(state.season_number).end_day;
             r.replay.advance_market(
                 &mut r.world,
                 state.season_number,
                 state.pc_epoch_day.min(end),
-                state.competition_calendar.as_ref(),
+                Some(cal),
             );
-            r.replay.population_mut().apply_fixture_dates(
-                state.competition_calendar.as_ref().unwrap(),
-                state.season_number,
-            );
-        }
-        if let Some(cal) = &state.competition_calendar {
-            self.retained
-                .as_mut()
-                .unwrap()
-                .replay
-                .override_coefficients(&cal.coefficients);
+            r.replay
+                .population_mut()
+                .apply_fixture_dates(cal, state.season_number);
+            r.replay.override_coefficients(&cal.coefficients);
         }
         self.retained.as_ref().unwrap().replay.pop()
     }
@@ -654,6 +657,41 @@ mod tests {
 mod dated_tests {
     use super::*;
     #[test]
+    fn rewinding_across_market_close_matches_fresh_replay_after_resume() {
+        let mut state = goat_core::state::WorldState::new();
+        state.world_seed = 42;
+        state.dated_calendar = true;
+        state.career_base_year = 2023;
+        state.season_number = 1;
+        state.competition_calendar = Some(goat_core::competitions::CompetitionCalendar {
+            market_enabled: true,
+            ..Default::default()
+        });
+        let mut hot = SimulationSession::new();
+        state.pc_epoch_day = 61;
+        let post_close_clubs = hot.population_deep(&state).club.clone();
+        let bytes = hot.resume_checkpoint(&state).unwrap();
+        let mut restored = SimulationSession::new();
+        assert!(restored.restore_checkpoint(&state, &bytes));
+
+        state.pc_epoch_day = 60;
+        let mut fresh = SimulationSession::new();
+        fresh.population_deep(&state);
+        let expected_replay = &fresh.retained.as_ref().unwrap().replay;
+        let expected = expected_replay.pop();
+        assert!(expected.club != post_close_clubs);
+        for session in [&mut hot, &mut restored] {
+            let actual = session.population_deep(&state);
+            assert!(actual.club == expected.club);
+            assert!(actual.contract_ends == expected.contract_ends);
+            assert!(actual.affiliations == expected.affiliations);
+            assert_eq!(
+                session.retained.as_ref().unwrap().replay.club_budgets(),
+                expected_replay.club_budgets()
+            );
+        }
+    }
+    #[test]
     fn dated_session_season_change_birthdays_and_year_key_equal_fresh() {
         let seed = 42;
         let c = goat_core::chronology::Chronology::new(2023);
@@ -906,6 +944,12 @@ impl SimulationSession {
             league.clubs = members;
         }
         let calendar = state.chronology()?;
+        if replay.pop().dated_rosters
+            && replay.applied_market_events()
+                != crate::market::events_through(calendar, state.season_number, state.pc_epoch_day)
+        {
+            return None;
+        }
         if replay.pop().dated_rosters
             != state
                 .competition_calendar

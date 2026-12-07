@@ -18,7 +18,6 @@ use goat_core::{
     calendar_loop::LEAGUE_COMPETITION_ID,
     generation::CreationChoices,
     positions::PrimaryPosition,
-    roles::NUM_ROLES,
     state::{reduce, FixtureImportance, Intent, PeerState, WorldState},
 };
 use goat_fixed::Fixed;
@@ -485,7 +484,7 @@ fn build_match_setup(
 /// Apply a completed round to the world state — shared by `skip_match` (auto
 /// sim) and `play_match_choice` (interactive completion). Mirrors the tail of
 /// the bridge's `play_round` / `make_beat_choice`: card intents, then
-/// `ApplyRoundResult` with goals/assists/decisive/clutch counted from moments.
+/// `ApplyRoundResult` with credited goals and assists and decisive/clutch counts from moments.
 #[allow(clippy::too_many_arguments)]
 fn apply_round(
     mut state: WorldState,
@@ -494,6 +493,7 @@ fn apply_round(
     div_idx: usize,
     pc_club_id: usize,
     world_seed: u64,
+    participation: Option<Intent>,
     pc_goals: u32,
     pc_assists: u32,
     pc_decisive: u32,
@@ -547,16 +547,10 @@ fn apply_round(
         round_results.push((h_pos, a_pos, gf, ga));
     }
 
+    if let Some(effects) = participation {
+        state = reduce(state, effects, &mut GoatRng::new(0));
+    }
     if yellow_cards > 0 || red_card {
-        state = reduce(
-            state,
-            Intent::ApplyMatchResult {
-                familiarity_xp: [Fixed::ZERO; NUM_ROLES],
-                energy_cost: Fixed::from_int(25),
-                injury_weeks: None,
-            },
-            &mut GoatRng::new(0),
-        );
         state = reduce(
             state,
             Intent::ApplyCardResult {
@@ -1042,6 +1036,7 @@ pub fn skip_match() -> String {
         goals_against,
         yc,
         rc,
+        participation,
         summary,
     ) = if is_suspended {
         // A suspended player's club still plays the fixture, but the PC
@@ -1057,21 +1052,13 @@ pub fn skip_match() -> String {
             ga,
             0u32,
             false,
+            None,
             format!("SUSPENDED — {own_name} {gf}–{ga} {}", opp.name),
         )
     } else {
         let setup = build_match_setup(&state, own_str, opp.strength, &opp.name, match_seed);
         let result = with_beat_lib(|lib| auto_play_match_unified(lib, setup, &mut match_rng));
-        let pc_goals = result
-            .moments
-            .iter()
-            .filter(|m| matches!(m.goal_event, Some(ScoreEvent::GoalFor)))
-            .count() as u32;
-        let pc_assists = result
-            .moments
-            .iter()
-            .filter(|m| matches!(m.goal_event, Some(ScoreEvent::AssistFor)))
-            .count() as u32;
+        let (pc_goals, pc_assists) = goat_match::beats::pc_goal_contributions(&result.goal_credits);
         let pc_decisive = result
             .moments
             .iter()
@@ -1108,6 +1095,7 @@ pub fn skip_match() -> String {
             result.goals_against,
             result.yellow_cards as u32,
             result.red_card,
+            result.league_participation(),
             summary,
         )
     };
@@ -1119,6 +1107,7 @@ pub fn skip_match() -> String {
         div_idx,
         pc_club_id,
         world_seed,
+        participation,
         pc_goals,
         pc_assists,
         pc_decisive,
@@ -1214,10 +1203,10 @@ pub fn play_match_choice(idx: usize) -> String {
         return err_json("no interactive match in progress — call play_match_start first");
     };
 
-    session.state =
-        with_beat_lib(|lib| advance_beat(session.state.clone(), idx, lib, &mut session.rng));
+    let previous_len = session.state.moments.len();
+    session.state = with_beat_lib(|lib| advance_beat(session.state, idx, lib, &mut session.rng));
 
-    let Some(last) = session.state.moments.last() else {
+    let Some(last) = session.state.choice_moment_since(previous_len) else {
         return err_json("beat produced no moment");
     };
     let success = last.success;
@@ -1244,20 +1233,10 @@ pub fn play_match_choice(idx: usize) -> String {
         .to_string();
     }
 
-    // Match complete — count PC contributions from moments, then apply the
+    // Match complete — count PC contributions from credited actors, then apply the
     // round exactly like skip_match does.
-    let pc_goals = session
-        .state
-        .moments
-        .iter()
-        .filter(|m| matches!(m.goal_event, Some(ScoreEvent::GoalFor)))
-        .count() as u32;
-    let pc_assists = session
-        .state
-        .moments
-        .iter()
-        .filter(|m| matches!(m.goal_event, Some(ScoreEvent::AssistFor)))
-        .count() as u32;
+    let (pc_goals, pc_assists) =
+        goat_match::beats::pc_goal_contributions(&session.state.goal_credits);
     let pc_decisive = session
         .state
         .moments
@@ -1342,6 +1321,11 @@ pub fn play_match_choice(idx: usize) -> String {
         session.div_idx,
         session.pc_club_id,
         session.world_seed,
+        session
+            .state
+            .final_result
+            .as_ref()
+            .and_then(|result| result.league_participation()),
         pc_goals,
         pc_assists,
         pc_decisive,

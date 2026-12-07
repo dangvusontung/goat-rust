@@ -271,7 +271,7 @@ impl Team {
         for i in off {
             let returning = self.candidates[i].returning && self.appearances[i].minutes >= 30;
             if !returning
-                && (self.keeper == Some(i) || minute == 45 && self.energy(i) >= 50 || minute < 60)
+                && (self.keeper == Some(i) || minute < 60 && (minute != 45 || self.energy(i) >= 50))
             {
                 continue;
             }
@@ -639,6 +639,21 @@ mod tests {
                 .position,
             2
         );
+    }
+    #[test]
+    fn tired_outfielder_can_be_replaced_at_halftime_without_using_a_window() {
+        let mut team = Team::new(&squad(0, 70), profiles()[0]);
+        let tired = team
+            .active
+            .iter()
+            .copied()
+            .find(|&i| Some(i) != team.keeper)
+            .unwrap();
+        team.candidates[tired].energy = 49;
+        team.substitute(45, 0);
+        assert_eq!(team.substitutions.len(), 1);
+        assert_eq!(team.substitutions[0].off, team.candidates[tired].player);
+        assert!(team.windows.is_empty());
     }
     #[test]
     fn fresh_high_stamina_players_are_not_replaced_without_a_tactical_reason() {

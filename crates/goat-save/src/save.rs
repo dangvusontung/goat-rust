@@ -90,7 +90,10 @@ pub const MAGIC: &[u8; 4] = b"GOAT";
 /// v29 adds canonical dated competition progress before the optional checkpoint.
 /// v30 adds dated-market policy and PC registration/contract decisions.
 /// v31 adds fixture identity and actual dates to NPC appearance records.
-pub const VERSION: u32 = 31;
+/// v32 records a rerolled player creation seed before the simulation version trailer.
+pub const VERSION: u32 = 32;
+
+const CREATION_SEED_TAG: u32 = 0x5345_4544;
 
 /// The SIMULATION-BEHAVIOUR version — independent of the layout VERSION above.
 /// Bump this whenever a change alters sim outcomes without changing the binary layout
@@ -117,7 +120,9 @@ pub const VERSION: u32 = 31;
 /// checkpoint format 1 is discarded and rebuilt once.
 /// 15: dated registration, transfer windows, contracts and academy intake. SIM14
 /// dated saves retain annual markets; derived format 2 is rebuilt once.
-pub const SIM_VERSION: u32 = 15;
+/// 16: corrected match credit, fatigue, halftime substitutions and national selection.
+/// SIM15 saves retain canonical results and rebuild their derived NPC checkpoint.
+pub const SIM_VERSION: u32 = 16;
 
 /// All the path-dependent data that must be persisted across save/load.
 #[derive(Debug, Clone)]
@@ -136,6 +141,7 @@ pub struct SaveData {
     pub realistic_npc: bool,
     // ── World seed ────────────────────────────────────────────────────────────
     pub world_seed: u64,
+    pub pc_creation_seed: Option<u64>,
     // ── PC creation ───────────────────────────────────────────────────────────
     pub pc_name: String,
     pub pc_position: u8, // PrimaryPosition as u8 (0..7)
@@ -329,6 +335,7 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         competition_calendar: state.competition_calendar.clone(),
         resume_checkpoint: Vec::new(),
         world_seed: state.world_seed,
+        pc_creation_seed: state.pc_creation_seed,
         pc_name: view.name.clone(),
         pc_position: state.pc_position,
         pc_nationality_idx: 0u8,
@@ -796,8 +803,8 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
         club: club.name.clone(),
     };
 
-    // Regenerate from world seed to get original potentials.
-    let mut view = generate_player(data.world_seed, &choices);
+    let creation_seed = data.pc_creation_seed.unwrap_or(data.world_seed);
+    let mut view = generate_player(creation_seed, &choices);
 
     // Overwrite path-dependent fields from save.
     for (a, &raw) in data.pc_current_attrs.iter().enumerate() {
@@ -846,6 +853,7 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_nationality = nationality;
     state.pc_position = data.pc_position;
     state.world_seed = data.world_seed;
+    state.pc_creation_seed = Some(creation_seed);
     state.pc_club_idx = data.pc_club_idx;
     state.pc_div_idx = data.pc_div_idx;
     state.pc_facilities_mult = facilities_mult(club.strength);
@@ -1233,6 +1241,10 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
         push_u32(&mut v, d.resume_checkpoint.len() as u32);
         v.extend_from_slice(&d.resume_checkpoint);
     }
+    if let Some(seed) = d.pc_creation_seed.filter(|&seed| seed != d.world_seed) {
+        push_u32(&mut v, CREATION_SEED_TAG);
+        push_u64(&mut v, seed);
+    }
     push_u32(&mut v, SIM_VERSION);
     v
 }
@@ -1245,6 +1257,7 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
 pub fn from_bytes(b: &[u8]) -> Result<SaveData, SaveError> {
     let (data, sim_version) = parse(b, true)?;
     if sim_version != SIM_VERSION
+        && sim_version != 15
         && !((sim_version == 13 && data.competition_calendar.is_none())
             || (sim_version == 14
                 && data
@@ -1823,6 +1836,13 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
         resume_checkpoint.extend_from_slice(&b[cur..cur + count]);
         cur += count;
     }
+    let pc_creation_seed =
+        if ver >= 32 && b.get(cur..cur + 4) == Some(&CREATION_SEED_TAG.to_le_bytes()) {
+            cur += 4;
+            Some(read_u64(b, &mut cur)?)
+        } else {
+            None
+        };
     // Sim-behaviour version (v20+). The field only EXISTS in v20+ layouts: for older
     // layout tags the cursor isn't at the trailer, so we must not read there at all —
     // a pre-20 save's sim_version is definitionally 0 (unknown/legacy semantics).
@@ -1847,6 +1867,7 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
             pc_played_fixture_ids,
             fixture_reschedules,
             world_seed,
+            pc_creation_seed,
             pc_name,
             pc_position,
             pc_nationality_idx,

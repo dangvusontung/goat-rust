@@ -14,12 +14,11 @@ use goat_core::{
     derive::{derive_attrs, ovr, role_rating},
     generation::CreationChoices,
     positions::PrimaryPosition,
-    roles::{RoleId, NUM_ROLES},
+    roles::RoleId,
     state::{reduce, Intent, PeerState, WorldState},
     tactical::TacticalProfile,
     week::{Intensity, Routine},
 };
-use goat_fixed::Fixed;
 use goat_match::{
     beats::ScoreEvent,
     discipline::RefPersonality,
@@ -935,6 +934,7 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
     // Sim PC match.
     let pc_fixture =
         goat_world::fixture_for_round(world_seed, season, div_idx, &div_clubs, pc_club_id, round);
+    let mut participation = None;
     let (pc_goals, pc_assists, pc_decisive, pc_clutch, pc_output, pc_result, match_dto) =
         if let Some(f) = pc_fixture {
             let is_home = f.home == pc_club_id;
@@ -1004,6 +1004,7 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
                 let result =
                     with_beat_lib(|lib| auto_play_match_unified(lib, setup, &mut match_rng));
 
+                participation = result.league_participation();
                 let stars = "★".repeat((result.player_output / 20 + 1).clamp(1, 5) as usize)
                     + &"☆".repeat(5 - (result.player_output / 20 + 1).clamp(1, 5) as usize);
                 let moments: Vec<String> = result
@@ -1028,20 +1029,8 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
                     })
                     .collect();
 
-                let pc_goals = result
-                    .moments
-                    .iter()
-                    .filter(|m| {
-                        matches!(m.goal_event, Some(goat_match::beats::ScoreEvent::GoalFor))
-                    })
-                    .count() as u32;
-                let pc_assists = result
-                    .moments
-                    .iter()
-                    .filter(|m| {
-                        matches!(m.goal_event, Some(goat_match::beats::ScoreEvent::AssistFor))
-                    })
-                    .count() as u32;
+                let (pc_goals, pc_assists) =
+                    goat_match::beats::pc_goal_contributions(&result.goal_credits);
                 let pc_decisive = result
                     .moments
                     .iter()
@@ -1131,16 +1120,10 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
     }
 
     let mut state = state;
+    if let Some(effects) = participation {
+        state = reduce(state, effects, &mut GoatRng::new(0));
+    }
     if match_dto.yellow_cards > 0 || match_dto.red_card {
-        state = reduce(
-            state,
-            Intent::ApplyMatchResult {
-                familiarity_xp: [Fixed::ZERO; NUM_ROLES],
-                energy_cost: Fixed::from_int(25),
-                injury_weeks: None,
-            },
-            &mut GoatRng::new(0),
-        );
         state = reduce(
             state,
             Intent::ApplyCardResult {
@@ -1885,24 +1868,21 @@ pub fn start_interactive_match() -> Option<ActiveBeatDto> {
 pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
     let mut session = ACTIVE_MATCH.lock().unwrap().take()?;
 
-    let prev_goals_for = session.state.goals_for;
-    let prev_goals_against = session.state.goals_against;
+    let previous_len = session.state.moments.len();
     let prev_yellow_cards = session.state.yellow_cards;
     let prev_red_card = session.state.red_card;
     let prev_output = session.state.player_output;
 
     session.state = with_beat_lib(|lib| {
-        advance_beat(
-            session.state.clone(),
-            choice_idx as usize,
-            lib,
-            &mut session.rng,
-        )
+        advance_beat(session.state, choice_idx as usize, lib, &mut session.rng)
     });
 
-    let last = session.state.moments.last()?;
-    let goal_for = session.state.goals_for > prev_goals_for;
-    let goal_against = session.state.goals_against > prev_goals_against;
+    let last = session.state.choice_moment_since(previous_len)?;
+    let goal_for = matches!(
+        last.goal_event,
+        Some(ScoreEvent::GoalFor | ScoreEvent::AssistFor)
+    );
+    let goal_against = last.goal_event == Some(ScoreEvent::GoalAgainst);
     let yellow_card = session.state.yellow_cards > prev_yellow_cards;
     let red_card = !prev_red_card && session.state.red_card;
     let output_delta = session.state.player_output - prev_output;
@@ -1911,18 +1891,9 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
     let opp_name = session.opp_name.clone();
 
     if session.state.is_complete {
-        let pc_goals = session
-            .state
-            .moments
-            .iter()
-            .filter(|m| matches!(m.goal_event, Some(ScoreEvent::GoalFor)))
-            .count() as u32;
-        let pc_assists = session
-            .state
-            .moments
-            .iter()
-            .filter(|m| matches!(m.goal_event, Some(ScoreEvent::AssistFor)))
-            .count() as u32;
+        let participation = session.state.final_result.as_ref()?.league_participation();
+        let (pc_goals, pc_assists) =
+            goat_match::beats::pc_goal_contributions(&session.state.goal_credits);
         let pc_decisive = session
             .state
             .moments
@@ -2027,16 +1998,10 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
             }
 
             let mut state = state;
+            if let Some(effects) = participation {
+                state = reduce(state, effects, &mut GoatRng::new(0));
+            }
             if yc > 0 || rc {
-                state = reduce(
-                    state,
-                    Intent::ApplyMatchResult {
-                        familiarity_xp: [Fixed::ZERO; NUM_ROLES],
-                        energy_cost: Fixed::from_int(25),
-                        injury_weeks: None,
-                    },
-                    &mut GoatRng::new(0),
-                );
                 state = reduce(
                     state,
                     Intent::ApplyCardResult {
@@ -2119,5 +2084,41 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
             final_result: None,
             game_state: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::*;
+
+    #[test]
+    fn mobile_round_persists_credited_goals_and_assists() {
+        // In seed 9's opener a teammate finishes the PC's pass. The engine
+        // records the team's only goal as GoalFor, with the PC as its assist.
+        for interactive in [false, true] {
+            new_game("Player".into(), 0, 0, 9, 0);
+            let (snapshot, result) = if interactive {
+                start_interactive_match().expect("opening fixture");
+                loop {
+                    let choice = {
+                        let session = ACTIVE_MATCH.lock().unwrap();
+                        let active = &session.as_ref().unwrap().state;
+                        goat_match::contest::auto_pick_generated_choice(
+                            &active.current_beat().unwrap().choices,
+                            &active.setup.player_attrs,
+                        )
+                    };
+                    let outcome = make_beat_choice(choice as u8).unwrap();
+                    if outcome.is_complete {
+                        break (outcome.game_state.unwrap(), outcome.final_result.unwrap());
+                    }
+                }
+            } else {
+                play_round(false)
+            };
+            assert_eq!(result.goals_for, 1);
+            assert_eq!(snapshot.season_goals, 0);
+            assert_eq!(with_state(|s| s.pc_season_assists), 1);
+        }
     }
 }

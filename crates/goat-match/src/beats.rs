@@ -71,6 +71,16 @@ pub struct GoalCredit {
     pub assist: Option<GoalActor>,
 }
 
+/// Count the protagonist's own goals and assists, using the credited actors.
+pub fn pc_goal_contributions(credits: &[GoalCredit]) -> (u32, u32) {
+    let goals = credits.iter().filter(|c| c.scorer == GoalActor::Pc).count();
+    let assists = credits
+        .iter()
+        .filter(|c| c.assist == Some(GoalActor::Pc))
+        .count();
+    (goals as u32, assists as u32)
+}
+
 // ── Headspace delta ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -130,4 +140,27 @@ pub struct GeneratedBeat {
     /// `SquadSheet::danger_man_in`). Counter/recap only: computing it is a
     /// deterministic scan that consumes no RNG, so it cannot perturb a match.
     pub danger_man: Option<String>,
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::*;
+
+    #[test]
+    fn count_only_personal_goals_and_assists_across_event_labels() {
+        let npc = GoalActor::Npc(Some(12));
+        let goal = |event, scorer, assist| GoalCredit {
+            event,
+            scorer,
+            assist,
+        };
+        let credits = [
+            goal(ScoreEvent::GoalFor, npc, None),
+            goal(ScoreEvent::GoalFor, npc, Some(GoalActor::Pc)),
+            goal(ScoreEvent::AssistFor, npc, Some(GoalActor::Pc)),
+            goal(ScoreEvent::GoalFor, GoalActor::Pc, None),
+            goal(ScoreEvent::GoalAgainst, npc, None),
+        ];
+        assert_eq!(pc_goal_contributions(&credits), (1, 2));
+    }
 }

@@ -27,6 +27,11 @@ pub fn events(c: Chronology, season: u32) -> [MarketEvent; 4] {
         kind,
     })
 }
+pub(crate) fn events_through(c: Chronology, season: u32, day: u32) -> u32 {
+    (season - 1) * EVENTS_PER_SEASON
+        + events(c, season).partition_point(|event| event.day <= day) as u32
+}
+
 /// Registrations execute only while a window is open, with inclusive closing dates.
 pub fn registration_open(c: Chronology, day: u32) -> bool {
     let d = c.date(day);

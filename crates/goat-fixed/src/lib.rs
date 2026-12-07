@@ -119,19 +119,37 @@ impl Div for Fixed {
 
 impl fmt::Debug for Fixed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Fixed({}.{:03})", self.0 / 1_000, (self.0 % 1_000).abs())
+        write!(f, "Fixed({self})")
     }
 }
 
 impl fmt::Display for Fixed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{:03}", self.0 / 1_000, (self.0 % 1_000).abs())
+        let magnitude = self.0.unsigned_abs();
+        let sign = if self.0 < 0 { "-" } else { "" };
+        write!(f, "{sign}{}.{:03}", magnitude / 1_000, magnitude % 1_000)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatting_preserves_the_sign_of_fractional_values() {
+        for (raw, expected) in [
+            (-125, "-0.125"),
+            (0, "0.000"),
+            (125, "0.125"),
+            (i32::MIN, "-2147483.648"),
+        ] {
+            assert_eq!(Fixed::raw(raw).to_string(), expected);
+            assert_eq!(
+                format!("{:?}", Fixed::raw(raw)),
+                format!("Fixed({expected})")
+            );
+        }
+    }
 
     #[test]
     fn golden_from_int() {

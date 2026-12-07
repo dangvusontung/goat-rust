@@ -779,7 +779,26 @@ pub struct ActiveMatchState {
     response_side: Possession,
 }
 
+impl MatchResult {
+    /// Development and fatigue from minutes actually played in a league match.
+    pub fn league_participation(&self) -> Option<goat_core::state::Intent> {
+        (self.minutes_played > 0).then(|| goat_core::state::Intent::ApplyMatchResult {
+            familiarity_xp: self.familiarity_xp,
+            energy_cost: Fixed::from_int(25 * self.minutes_played as i32 / 90),
+            injury_weeks: None,
+        })
+    }
+}
+
 impl ActiveMatchState {
+    /// The user's resolved decision precedes automatic follow-ups and NPC intervals.
+    pub fn choice_moment_since(&self, previous_len: usize) -> Option<&MomentSummary> {
+        self.moments
+            .get(previous_len..)?
+            .iter()
+            .find(|moment| moment.is_action)
+    }
+
     pub fn current_beat(&self) -> Option<&GeneratedBeat> {
         self.current.as_ref()
     }
@@ -2952,16 +2971,7 @@ pub fn dated_match_receipt(
     } else {
         [result.goals_against, result.goals_for]
     };
-    let pc_goals = result
-        .goal_credits
-        .iter()
-        .filter(|g| g.scorer == GoalActor::Pc)
-        .count() as u32;
-    let pc_assists = result
-        .goal_credits
-        .iter()
-        .filter(|g| g.assist == Some(GoalActor::Pc))
-        .count() as u32;
+    let (pc_goals, pc_assists) = crate::beats::pc_goal_contributions(&result.goal_credits);
     let mut credits = Vec::new();
     let mut loads = Vec::new();
     for (side, players) in roster.teams.iter().enumerate() {

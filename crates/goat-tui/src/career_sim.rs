@@ -357,23 +357,8 @@ fn main() {
         } else {
             format!("{}Y", r.yellow_cards)
         };
-        let player_goals = r
-            .goal_credits
-            .iter()
-            .filter(|c| {
-                c.event == ScoreEvent::GoalFor && c.scorer == goat_match::beats::GoalActor::Pc
-            })
-            .count();
-        // BL5.1 via the credit record (Match Flow marks PC assists as a
-        // GoalFor credit with assist = Pc — there are no `assist_for` moment
-        // events in the merged beats.json).
-        let player_assists = r
-            .goal_credits
-            .iter()
-            .filter(|c| {
-                c.event == ScoreEvent::GoalFor && c.assist == Some(goat_match::beats::GoalActor::Pc)
-            })
-            .count();
+        let (player_goals, player_assists) =
+            goat_match::beats::pc_goal_contributions(&r.goal_credits);
         let player_decisive = r
             .moments
             .iter()
@@ -397,7 +382,6 @@ fn main() {
     if args.iter().any(|a| a == "--season-beats") {
         let p = args.iter().position(|a| a == "--season-beats").unwrap();
         let seed: u64 = args.get(p + 1).and_then(|s| s.parse().ok()).unwrap_or(7);
-        use goat_match::beats::ScoreEvent;
 
         let lib = BeatLibrary::load(BEATS_JSON).expect("beats.json must parse");
         let world = WorldGenesis::generate(seed);
@@ -531,21 +515,7 @@ fn main() {
                 );
             }
 
-            let goals = r
-                .goal_credits
-                .iter()
-                .filter(|c| {
-                    c.event == ScoreEvent::GoalFor && c.scorer == goat_match::beats::GoalActor::Pc
-                })
-                .count() as u32;
-            let assists = r
-                .goal_credits
-                .iter()
-                .filter(|c| {
-                    c.event == ScoreEvent::GoalFor
-                        && c.assist == Some(goat_match::beats::GoalActor::Pc)
-                })
-                .count() as u32;
+            let (goals, assists) = goat_match::beats::pc_goal_contributions(&r.goal_credits);
             let decisive = r
                 .moments
                 .iter()

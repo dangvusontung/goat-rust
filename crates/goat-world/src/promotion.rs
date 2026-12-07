@@ -1307,6 +1307,9 @@ impl ReplayCache {
     pub(crate) fn enable_dated_market(&mut self) {
         self.pop.enable_dated_rosters();
     }
+    pub(crate) fn applied_market_events(&self) -> u32 {
+        self.market_events
+    }
     /// Fixed domain dates, independent of fixture count and renderer reads.
     pub(crate) fn advance_market(
         &mut self,

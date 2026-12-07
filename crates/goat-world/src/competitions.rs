@@ -881,6 +881,7 @@ fn roster_from_population(
 ) -> MatchRoster {
     let cal = state.competition_calendar.as_ref().unwrap();
     let week = f.day / 7;
+    let unavailable = |idx| !pop.is_available(idx, week) || banned(state, cal, pop, idx, f);
     let teams = [f.home, f.away].map(|team| {
         let mut ids = (0..pop.len())
             .filter(|&i| {
@@ -895,13 +896,13 @@ fn roster_from_population(
             ids.sort_by_key(|&i| (std::cmp::Reverse(pop.current_ovr(i, week)), i));
             let keepers = ids
                 .iter()
-                .filter(|&&i| pop.goalkeeper[i])
+                .filter(|&&i| pop.goalkeeper[i] && !unavailable(i))
                 .take(3)
                 .copied()
                 .collect::<Vec<_>>();
             let mut selected = ids
                 .iter()
-                .filter(|&&i| !pop.goalkeeper[i])
+                .filter(|&&i| !pop.goalkeeper[i] && !unavailable(i))
                 .take(20)
                 .copied()
                 .collect::<Vec<_>>();
@@ -927,7 +928,7 @@ fn roster_from_population(
                     returning: pop.medical_status(idx, week).is_some_and(|m| {
                         matches!(m.phase, goat_core::medical::RecoveryPhase::Returning { .. })
                     }),
-                    banned: !pop.is_available(idx, week) || banned(state, cal, pop, idx, f),
+                    banned: !f.national() && unavailable(idx),
                 }
             })
             .collect()
@@ -2033,6 +2034,37 @@ impl SimulationSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn national_callups_replace_unavailable_keepers_and_outfielders() {
+        let world = WorldGenesis::generate(42);
+        let pop = crate::population::genesis_dated(42, &world, 2023);
+        let mut state = WorldState::new();
+        state.competition_calendar = Some(CompetitionCalendar::default());
+        let f = fixture(1, 6, 0, 0, 1, 0, 0, 64, 0, 1, 4);
+        let mut candidates = (0..pop.len())
+            .filter(|&i| pop.nation[i] == 0 && pop.is_available(i, f.day / 7))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|&i| (std::cmp::Reverse(pop.current_ovr(i, f.day / 7)), i));
+        let (keepers, outfield): (Vec<_>, Vec<_>) =
+            candidates.into_iter().partition(|&i| pop.goalkeeper[i]);
+        for &idx in keepers.iter().take(3).chain(outfield.iter().take(1)) {
+            state.npc_cards.push(NpcCardEvent {
+                season: 1,
+                competition_id: f.competition,
+                pop_idx: idx as u32,
+                fixture_id: 1,
+                epoch_day: f.day - 1,
+                minute: 10,
+                kind: 2,
+            });
+        }
+        let roster = roster_from_population(&pop, &state, &world, &f);
+        let selected = &roster.teams[0];
+        assert_eq!(selected.len(), 23);
+        assert!(selected.iter().all(|p| !p.banned));
+        assert!(selected.iter().any(|p| p.id == keepers[3] as u32));
+        assert!(selected.iter().any(|p| p.id == outfield[20] as u32));
+    }
     #[test]
     fn rest_conflicts_keep_identity_and_resolved_leg_date() {
         let c = Chronology::new(2023);

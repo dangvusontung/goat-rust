@@ -182,14 +182,8 @@ fn main() {
 
         // PC goals = goals CREDITED to the PC (PA2 M3) — team goals finished by
         // a teammate (incl. off the PC's delivery = his assists) don't count.
-        let pc_goals = r
-            .goal_credits
-            .iter()
-            .filter(|c| {
-                c.event == goat_match::beats::ScoreEvent::GoalFor
-                    && c.scorer == goat_match::beats::GoalActor::Pc
-            })
-            .count() as u64;
+        let (pc_goals, _) = goat_match::beats::pc_goal_contributions(&r.goal_credits);
+        let pc_goals = u64::from(pc_goals);
 
         match r.goals_for.cmp(&r.goals_against) {
             std::cmp::Ordering::Greater => {

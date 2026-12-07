@@ -1,7 +1,7 @@
 //! Save/load round-trip golden tests.
 //!
 //! Serialize to bytes → deserialize → verify fields identical.
-//! Potentials are re-derived from the world seed on load.
+//! Potentials are re-derived from the player creation seed on load.
 
 use goat_core::{
     attrs::{AttrId, NUM_ATTRS},
@@ -34,6 +34,10 @@ fn test_world() -> WorldGenesis {
 }
 
 fn setup_state() -> WorldState {
+    setup_with_creation_seed(TEST_WORLD_SEED)
+}
+
+fn setup_with_creation_seed(creation_seed: u64) -> WorldState {
     let world = test_world();
     let world_seed = TEST_WORLD_SEED;
     // Second tier of the first generated nation, 4th club — analogous to the old
@@ -52,7 +56,7 @@ fn setup_state() -> WorldState {
     state = reduce(
         state,
         Intent::CreatePlayer {
-            seed: world_seed,
+            seed: creation_seed,
             choices,
         },
         &mut GoatRng::new(0),
@@ -83,6 +87,37 @@ fn setup_state() -> WorldState {
     // Advance 8 weeks so state is non-trivial.
     state = reduce(state, Intent::AdvanceWeeks { n: 8 }, &mut GoatRng::new(99));
     state
+}
+
+#[test]
+fn rerolled_creation_seed_and_potentials_survive_save_load() {
+    use goat_save::save::{from_bytes, to_bytes};
+
+    // Zero is a valid rerolled seed, distinct from the test world seed.
+    let state = setup_with_creation_seed(0);
+    let view = state.pc_display_view();
+    let bytes = to_bytes(&from_world_state(&state, &view));
+    let restored = to_world_state(&from_bytes(&bytes).unwrap(), &test_world());
+    assert_eq!(restored.pc_creation_seed, Some(0));
+    assert_eq!(restored.pc_display_view().potential, view.potential);
+}
+
+#[test]
+fn layout_31_uses_world_seed_when_creation_seed_is_unavailable() {
+    use goat_save::save::{from_bytes, to_bytes};
+
+    let state = setup_state();
+    let mut bytes = to_bytes(&from_world_state(&state, &state.pc_display_view()));
+    // Same-seed careers have no optional seed section in layout 32.
+    bytes[4..8].copy_from_slice(&31u32.to_le_bytes());
+    let trailer = bytes.len() - 4;
+    bytes[trailer..].copy_from_slice(&15u32.to_le_bytes());
+    let restored = to_world_state(&from_bytes(&bytes).unwrap(), &test_world());
+    assert_eq!(restored.pc_creation_seed, Some(TEST_WORLD_SEED));
+    assert_eq!(
+        restored.pc_display_view().potential,
+        state.pc_display_view().potential
+    );
 }
 
 #[test]

@@ -52,6 +52,8 @@ pub struct WorldState {
     // ── Phase 5 ───────────────────────────────────────────────────────────────
     /// Master seed used to generate the world (clubs, fixtures).
     pub world_seed: u64,
+    /// Seed used to create the player, which can differ from the world after a reroll.
+    pub pc_creation_seed: Option<u64>,
     /// PC's club index in goat-world's CLUBS array.
     pub pc_club_idx: u16,
     /// Index of PC's division in DIV_CLUBS.
@@ -423,6 +425,7 @@ impl WorldState {
             last_week_events: Vec::new(),
             last_week_growth: [Fixed::ZERO; NUM_ATTRS],
             world_seed: 0,
+            pc_creation_seed: None,
             pc_club_idx: 0,
             pc_div_idx: 0,
             pc_facilities_mult: Fixed::ONE,
@@ -1065,6 +1068,7 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             if state.pc_player_id.is_some() {
                 return state;
             }
+            state.pc_creation_seed = Some(seed);
             let mut view = generation::generate_player(seed, &choices);
             view.age_weeks = START_AGE_WEEKS;
             view.energy = ENERGY_START;

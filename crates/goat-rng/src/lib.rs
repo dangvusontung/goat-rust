@@ -15,6 +15,9 @@ pub trait RngSource {
     /// Uses rejection sampling to eliminate modulo bias.
     fn next_range_u64(&mut self, lo: u64, hi: u64) -> u64 {
         debug_assert!(lo <= hi, "lo must be <= hi");
+        if lo == 0 && hi == u64::MAX {
+            return self.next_u64();
+        }
         let range = hi - lo + 1;
         // Largest multiple of `range` that fits in u64.
         let limit = u64::MAX - (u64::MAX % range);
@@ -110,6 +113,14 @@ mod tests {
         // It would be astronomically unlikely for all 10 to match.
         let differs = (0..10).any(|_| a.next_u64() != b.next_u64());
         assert!(differs);
+    }
+
+    #[test]
+    fn full_u64_range_uses_the_raw_draw() {
+        let mut rng = GoatRng::new(17);
+        let mut raw = rng.clone();
+        assert_eq!(rng.next_range_u64(0, u64::MAX), raw.next_u64());
+        assert_eq!(rng.state(), raw.state());
     }
 
     #[test]

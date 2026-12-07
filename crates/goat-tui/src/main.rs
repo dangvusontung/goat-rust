@@ -172,13 +172,16 @@ fn main() {
                                             );
                                         }
                                         let simulation_session = session_from_save(&data, &state);
+                                        let pc_traits = creation_traits(
+                                            state.pc_creation_seed.unwrap_or(state.world_seed),
+                                        );
                                         drop(data);
                                         run_game_loop(
                                             &mut lines,
                                             &mut out,
                                             state,
                                             &beat_lib,
-                                            PlayerTraits::default(),
+                                            pc_traits,
                                             world,
                                             simulation_session,
                                         );
@@ -423,10 +426,7 @@ fn run_new_game(
 
                     // Roll hidden trait ceilings from creation seed (§A.3 aptitude).
                     // XOR with a domain tag so trait rolls don't alias attribute rolls.
-                    let pc_traits = PlayerTraits::roll_from_seed(
-                        effective_seed,
-                        &mut GoatRng::new(effective_seed ^ 0x7261_6974_0000_0001),
-                    );
+                    let pc_traits = creation_traits(effective_seed);
 
                     if !std::env::args().any(|a| a == "--legacy-calendar") {
                         state = reduce(
@@ -1933,22 +1933,8 @@ fn run_next_round(
                 // finished by a named teammate (incl. off the PC's delivery) no
                 // longer inflate his tally. Assists count his deliveries
                 // finished by teammates (BL5.1 split, via the credit record).
-                let pc_goals = result
-                    .goal_credits
-                    .iter()
-                    .filter(|c| {
-                        c.event == ScoreEvent::GoalFor
-                            && c.scorer == goat_match::beats::GoalActor::Pc
-                    })
-                    .count() as u32;
-                let pc_assists = result
-                    .goal_credits
-                    .iter()
-                    .filter(|c| {
-                        c.event == ScoreEvent::GoalFor
-                            && c.assist == Some(goat_match::beats::GoalActor::Pc)
-                    })
-                    .count() as u32;
+                let (pc_goals, pc_assists) =
+                    goat_match::beats::pc_goal_contributions(&result.goal_credits);
                 let pc_decisive = result.moments.iter().filter(|m| is_decisive(m)).count() as u32;
                 let pc_clutch = result.moments.iter().filter(|m| is_clutch(m)).count() as u32;
                 let pc_result: i8 = if result.goals_for > result.goals_against {
@@ -2017,18 +2003,8 @@ fn run_next_round(
                 // PA2 M4: match effects scale with minutes. A DNP (benched all
                 // game) keeps M1.5 semantics: no form/stat gain, no match
                 // counted, no energy cost, trust untouched (favor still drifts).
-                if result.minutes_played > 0 {
-                    // Apply match effects (familiarity XP + energy cost).
-                    let energy_cost = Fixed::from_int(25 * result.minutes_played as i32 / 90);
-                    state = reduce(
-                        state,
-                        Intent::ApplyMatchResult {
-                            familiarity_xp: result.familiarity_xp,
-                            energy_cost,
-                            injury_weeks: None,
-                        },
-                        &mut GoatRng::new(0),
-                    );
+                if let Some(effects) = result.league_participation() {
+                    state = reduce(state, effects, &mut GoatRng::new(0));
 
                     // Apply card result (updates suspensions and discipline rep).
                     if result.yellow_cards > 0 || result.red_card {
@@ -2405,11 +2381,7 @@ fn maybe_play_cup_fixture(
         };
         let result = auto_play_match_unified(beat_lib, setup, &mut match_rng);
         render_match_result(out, &result, &opp.name);
-        let goals = result
-            .moments
-            .iter()
-            .filter(|m| matches!(m.goal_event, Some(ScoreEvent::GoalFor)))
-            .count() as u32;
+        let (goals, _) = goat_match::beats::pc_goal_contributions(&result.goal_credits);
         let winner = if result.goals_for == result.goals_against {
             let mut tiebreak_rng = GoatRng::new(cup_seed ^ 0xBEEF);
             break_tie(
@@ -4338,6 +4310,10 @@ fn run_contract_negotiation(
         }
     }
     state
+}
+
+fn creation_traits(seed: u64) -> PlayerTraits {
+    PlayerTraits::roll_from_seed(seed, &mut GoatRng::new(seed ^ 0x7261_6974_0000_0001))
 }
 
 // ── Phase 9: Peer cohort helpers ──────────────────────────────────────────────

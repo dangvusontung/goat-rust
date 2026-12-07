@@ -642,3 +642,18 @@ fn retire_sets_flag_via_bridge() {
         "retire() must flip is_retired on the snapshot"
     );
 }
+
+#[test]
+fn card_free_opener_costs_energy_after_training() {
+    let _g = serial();
+    for seed in SEED..SEED + 20 {
+        api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, seed, LIFESTYLE_PRO);
+        let before = api::advance_week();
+        let (after, result) = api::play_round(false);
+        if result.yellow_cards == 0 && !result.red_card {
+            assert_eq!(after.energy, (before.energy - 25).max(0));
+            return;
+        }
+    }
+    panic!("Expected a card-free opener among the test seeds");
+}

@@ -1,9 +1,11 @@
 # Become the GOAT — Project Context Document
 
-Latest core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
+Current simulation: SIM16, save layout 32, checkpoint format 4. See the [Vietnamese Rust code guide](docs/RUST-CODE-GUIDE.vi.md) for crate responsibilities, implementation entry points and regression tests.
+
+Previous core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
 NPC transfers run in summer/winter windows, academy entry is July 1, and dated
 registration/contracts survive replay and save/load. PC acceptance validates the
-live club/league and refreshes ranked deep scope. Layout 30 / checkpoint format 3.
+live club/league and refreshes ranked deep scope.
 Milestones 4–5 are implemented within documented baseline policies; NPC expiry
 still automatically renews. Capacity/mobile measurements are milestone 6.
 Fresh TUI test careers use `--dated-competitions`; migrated SIM14 dated careers
@@ -43,6 +45,7 @@ footballer from academy at 16 to retirement. The goal is not winning trophies bu
 **building a legacy case** that in-game pundits and "schools of greatness" argue
 about forever.
 
+- **Mobile is the primary target platform.** All web and TUI builds are for testing only.
 - **Headless, deterministic simulation core in Rust**, 100% offline at runtime.
 - **Swappable renderers:** the core never knows what renders it. The first renderer
   is a plain text TUI (`goat-tui`). A Flutter mobile renderer comes later via an FFI
@@ -67,9 +70,11 @@ crates/
                         #   contracts, life & money
   goat-save/            # tiny-save serialization
   goat-calendar/        # day-tick time orchestrator, flashpoint arbitration, RNG forking
+  goat-training/        # training subsystem and progression models
   goat-traits/          # traits & mastery
   goat-bridge/          # FFI bridge for Flutter (flutter_rust_bridge =2.9.0, pinned)
   goat-tui/             # text renderer BINARY — the playable game + dev harnesses
+  goat-web/             # WebAssembly testing interface
 docs/
   DESIGN_BIBLE.md       # game design intent — never contradict it
   MAIN.md               # merged design docs (bible + match + calendar + training + traits)

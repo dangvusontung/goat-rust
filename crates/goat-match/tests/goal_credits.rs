@@ -123,3 +123,24 @@ fn credit_shapes_cover_pc_goal_assist_and_opponent() {
     assert!(auto_goals > 0, "auto flow must produce team goals");
     assert!(opp_goals > 0, "opponents must score some goals");
 }
+
+#[test]
+fn interactive_feedback_tracks_the_chosen_action_before_npc_play() {
+    use goat_match::sim::{advance_beat, start_match_unified};
+
+    let library = lib();
+    let mut rng = GoatRng::new(42);
+    let mut active = start_match_unified(&library, setup_with_ids(), &mut rng);
+    while let Some(beat) = active.current_beat() {
+        let chosen_id = beat.situation_id.clone();
+        let previous_len = active.moments.len();
+        active = advance_beat(active, 0, &library, &mut rng);
+        if active.moments.last().is_some_and(|m| !m.is_action) {
+            let chosen = active.choice_moment_since(previous_len).unwrap();
+            assert!(chosen.is_action);
+            assert_eq!(chosen.beat_id, chosen_id);
+            return;
+        }
+    }
+    panic!("Expected an NPC interval following the chosen action");
+}
