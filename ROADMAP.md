@@ -3,7 +3,7 @@
 Latest core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
 NPC transfers run in summer/winter windows, academy entry is July 1, and dated
 registration/contracts survive replay and save/load. PC acceptance validates the
-live club/league and refreshes ranked deep scope. Layout 30 / checkpoint format 3.
+live club/league and refreshes ranked deep scope. Layout 31 / checkpoint format 4.
 Milestones 4–5 are implemented within documented baseline policies; NPC expiry
 still automatically renews. Capacity/mobile measurements are milestone 6.
 Fresh TUI test careers use `--dated-competitions`; migrated SIM14 dated careers
@@ -42,8 +42,11 @@ career model currently contains 20, while the retained alternative contains 50.
 Calendar progression is live; weekly training remains canonical in `goat-core`.
 
 The whole game, built in 10 phases. Each phase has a **playable gate** — something you
-can do in `goat-tui` when it lands. Claude Code works one phase per task file
-(`tasks/TASK-NN-*.md`), in order, with review pauses inside each.
+can do in `goat-tui` when it lands. `goat-tui` (and, added later, `goat-web`) exist as
+dev/testing harnesses for exercising and manually verifying the core; the actual shipping
+renderer is the Flutter mobile app built against `goat-bridge` (see CLAUDE.md's Project
+overview, and `docs/CLIENT-IMPL.md` / `docs/FLUTTER-APP-GUIDE.md`). Claude Code works one
+phase per task file (`tasks/TASK-NN-*.md`), in order, with review pauses inside each.
 
 Principles baked into the ordering:
 - **Playable from Phase 2 onward.** The TUI arrives early and grows with every phase —
@@ -129,3 +132,14 @@ Current update (2026-10-06): [v8 dated NPC fixture workload](docs/NPC-FIXTURE-WO
 SIM_VERSION 8 / save layout 23. Observed engine minutes override background
 plans; rest gaps and congestion affect energy and injury risk. Weekly training
 and 364/365-day clock differences remain documented limitations.
+Goalkeeper career, final tuning numbers (placeholders throughout, centralized in `tuning`
+modules), beat-library volume beyond the starter set, deeper relationship web. All parked
+per bible §11.
+
+**No longer out of scope, superseding the above:** the Flutter renderer and `goat-bridge`
+FFI were originally parked for this roadmap but are now actively under construction — see
+`docs/CLIENT-IMPL.md` (bridge API reference) and `docs/FLUTTER-APP-GUIDE.md` (screen-by-
+screen build guide, which tracks how far `goat-bridge` lags the core via
+`tasks/TASK-BRIDGE-refresh.md`). `goat-web` (a WASM browser dev harness, `crates/goat-web`
++ `web/`) was also added after this roadmap was written and isn't listed in the phase table
+above; treat it the same as `goat-tui` — a testing surface, not a phase deliverable.
