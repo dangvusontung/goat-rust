@@ -89,7 +89,8 @@ pub const MAGIC: &[u8; 4] = b"GOAT";
 /// v27 adds the NPC match-model choice and discipline journal.
 /// v29 adds canonical dated competition progress before the optional checkpoint.
 /// v30 adds dated-market policy and PC registration/contract decisions.
-pub const VERSION: u32 = 30;
+/// v31 adds fixture identity and actual dates to NPC appearance records.
+pub const VERSION: u32 = 31;
 
 /// The SIMULATION-BEHAVIOUR version — independent of the layout VERSION above.
 /// Bump this whenever a change alters sim outcomes without changing the binary layout
@@ -1143,6 +1144,11 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
         push_u32(&mut v, rec.round);
         v.push(rec.div);
         workload_codec::write_credits(&mut v, &rec.credits);
+        v.push(u8::from(rec.fixture.is_some()));
+        if let Some((id, day)) = rec.fixture {
+            push_u64(&mut v, id);
+            push_u32(&mut v, day);
+        }
     }
     // v21+ (merge): PA2 M4 substitutions (0 = None)
     push_u32(&mut v, d.pc_injury_return_week.unwrap_or(0));
@@ -1531,7 +1537,17 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
                     }
                     credits
                 };
+                let fixture = if ver >= 31 {
+                    match read_u8(b, &mut cur)? {
+                        0 => None,
+                        1 => Some((read_u64(b, &mut cur)?, read_u32(b, &mut cur)?)),
+                        _ => return Err(SaveError::Corrupt("invalid NPC credit fixture tag")),
+                    }
+                } else {
+                    None
+                };
                 orbit_records.push(goat_core::state::OrbitMatchRecord {
+                    fixture,
                     season,
                     round,
                     div,

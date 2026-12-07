@@ -358,6 +358,8 @@ pub struct NpcMatchCredit {
 /// every rebuild — everything NOT touched by a PC match stays purely derived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrbitMatchRecord {
+    /// Canonical fixture ID and actual match day, absent in legacy records.
+    pub fixture: Option<(u64, u32)>,
     pub season: u32,
     pub round: u32,
     /// Division the fixture belonged to (PC may change divisions between seasons).
@@ -1841,9 +1843,20 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
         }
         Intent::RecordOrbitMatch { record } => {
             if state.dated_calendar {
-                if let Some(old) = state.orbit_records.iter_mut().find(|r| {
-                    r.season == record.season && r.round == record.round && r.div == record.div
-                }) {
+                if let Some(old) =
+                    state
+                        .orbit_records
+                        .iter_mut()
+                        .find(|r| match (r.fixture, record.fixture) {
+                            (Some((a, _)), Some((b, _))) => a == b,
+                            (None, None) => {
+                                r.season == record.season
+                                    && r.round == record.round
+                                    && r.div == record.div
+                            }
+                            _ => false,
+                        })
+                {
                     for credit in record.credits {
                         if !old.credits.iter().any(|c| c.pop_idx == credit.pop_idx) {
                             old.credits.push(credit);
@@ -2266,6 +2279,32 @@ mod tests {
         state.pc_player_id = Some(id);
         state.pc_club = "Riverside Town".to_string();
         id
+    }
+
+    #[test]
+    fn dated_orbit_credits_deduplicate_by_fixture_after_transfer() {
+        let mut state = WorldState::new();
+        state.dated_calendar = true;
+        let first = OrbitMatchRecord {
+            fixture: Some((124, 100)),
+            season: 1,
+            round: 4,
+            div: 0,
+            credits: vec![NpcMatchCredit {
+                pop_idx: 7,
+                goals: 1,
+                assists: 0,
+                result: 1,
+            }],
+        };
+        let second = OrbitMatchRecord {
+            fixture: Some((152, 105)),
+            ..first.clone()
+        };
+        for record in [first.clone(), second.clone(), second.clone()] {
+            state = reduce(state, Intent::RecordOrbitMatch { record }, &mut make_rng());
+        }
+        assert_eq!(state.orbit_records, [first, second]);
     }
 
     #[test]

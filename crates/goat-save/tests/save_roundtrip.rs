@@ -1191,6 +1191,53 @@ fn current_save_roundtrips_through_guarded_from_bytes() {
 }
 
 #[test]
+fn v30_orbit_credits_load_without_fixture_metadata() {
+    use goat_core::state::{NpcMatchCredit, OrbitMatchRecord};
+    use goat_save::save::{from_bytes, to_bytes};
+
+    let mut state = setup_state();
+    let fixture = (0xA1B2_C3D4_E5F6_0718u64, 319u32);
+    let record = OrbitMatchRecord {
+        fixture: Some(fixture),
+        season: 1,
+        round: 12,
+        div: 3,
+        credits: vec![NpcMatchCredit {
+            pop_idx: 42,
+            goals: 1,
+            assists: 0,
+            result: 1,
+        }],
+    };
+    state.orbit_records.push(record.clone());
+    let data = from_world_state(&state, &state.players.snapshot(state.pc_player_id.unwrap()));
+    let mut bytes = to_bytes(&data);
+    assert_eq!(
+        from_bytes(&bytes).unwrap().orbit_records,
+        std::slice::from_ref(&record)
+    );
+
+    // Reconstruct v30 by removing this record's v31-only tag and payload.
+    let mut metadata = vec![1];
+    metadata.extend_from_slice(&fixture.0.to_le_bytes());
+    metadata.extend_from_slice(&fixture.1.to_le_bytes());
+    let offset = bytes
+        .windows(metadata.len())
+        .position(|w| w == metadata)
+        .unwrap();
+    bytes.drain(offset..offset + metadata.len());
+    bytes[4..8].copy_from_slice(&30u32.to_le_bytes());
+    let loaded = from_bytes(&bytes).unwrap();
+    assert_eq!(
+        loaded.orbit_records,
+        [OrbitMatchRecord {
+            fixture: None,
+            ..record
+        }]
+    );
+}
+
+#[test]
 fn save_load_restores_manager_relation_v11() {
     // Full byte path for the v21 manager trust/favor fields (PA2 M1.5).
     let mut state = setup_state();
@@ -1540,6 +1587,7 @@ fn compact_journal_preserves_multi_season_health_and_future_replay() {
     state
         .orbit_records
         .push(goat_core::state::OrbitMatchRecord {
+            fixture: None,
             season: 1,
             round: 0,
             div: 1,

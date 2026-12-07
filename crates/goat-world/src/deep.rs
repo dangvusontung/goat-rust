@@ -614,6 +614,7 @@ impl SimulationSession {
                     state,
                     Intent::RecordOrbitMatch {
                         record: OrbitMatchRecord {
+                            fixture: None,
                             season: result.season,
                             round: result.round,
                             div: result.league as u8,

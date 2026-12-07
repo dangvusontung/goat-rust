@@ -6,7 +6,7 @@ use std::{
 };
 
 /// Cache format, independent of the save container and frozen football model.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 /// Football/medical behavior version captured by this derived cache.
 pub const MODEL: u32 = 15;
 /// Reject oversized/unbounded optional cache payloads before allocating.
@@ -292,18 +292,21 @@ impl Snapshot for goat_core::state::OrbitMatchRecord {
         self.season.write(out);
         self.round.write(out);
         self.div.write(out);
+        self.fixture.write(out);
         goat_core::journal::write_credits(out, &self.credits);
     }
     fn read(r: &mut Reader<'_>) -> Option<Self> {
         let season = u32::read(r)?;
         let round = u32::read(r)?;
         let div = u8::read(r)?;
+        let fixture = Option::<(u64, u32)>::read(r)?;
         let count = u32::read(r)?;
         let credits = goat_core::journal::read_credits(r.bytes, &mut r.pos, count).ok()?;
         Some(Self {
             season,
             round,
             div,
+            fixture,
             credits,
         })
     }

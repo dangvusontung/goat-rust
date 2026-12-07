@@ -214,6 +214,11 @@ pub fn pack_records<'a>(
         push_u32(&mut bytes, record.season);
         push_u32(&mut bytes, record.round);
         bytes.push(record.div);
+        bytes.push(u8::from(record.fixture.is_some()));
+        if let Some((id, day)) = record.fixture {
+            push_u64(&mut bytes, id);
+            push_u32(&mut bytes, day);
+        }
         write_credits(&mut bytes, &record.credits);
     }
     bytes
@@ -228,19 +233,25 @@ pub fn matches_records<'a>(
     let mut cur = 0;
     let check = || -> Result<bool, DecodeError> {
         let count = read_u32(bytes, &mut cur)?;
-        if count as usize > bytes.len().saturating_sub(cur) / 13 {
+        if count as usize > bytes.len().saturating_sub(cur) / 14 {
             return Ok(false);
         }
         for _ in 0..count {
             let season = read_u32(bytes, &mut cur)?;
             let round = read_u32(bytes, &mut cur)?;
             let div = read_u8(bytes, &mut cur)?;
+            let fixture = match read_u8(bytes, &mut cur)? {
+                0 => None,
+                1 => Some((read_u64(bytes, &mut cur)?, read_u32(bytes, &mut cur)?)),
+                _ => return Ok(false),
+            };
             let count = read_u32(bytes, &mut cur)?;
             let credits = read_credits(bytes, &mut cur, count)?;
             let Some(record) = records.next() else {
                 return Ok(false);
             };
             if (season, round, div) != (record.season, record.round, record.div)
+                || fixture != record.fixture
                 || credits != record.credits
             {
                 return Ok(false);

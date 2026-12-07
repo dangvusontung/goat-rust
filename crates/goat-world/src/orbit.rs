@@ -244,6 +244,7 @@ mod tests {
 
     fn rec(season: u32, round: u32, div: u8, credits: Vec<NpcMatchCredit>) -> OrbitMatchRecord {
         OrbitMatchRecord {
+            fixture: None,
             season,
             round,
             div,
@@ -300,6 +301,41 @@ mod tests {
         let cold = pop2.form[idx as usize];
         assert!(cold < 50, "goalless losses sink form: {cold}");
         assert!(hot > cold);
+    }
+
+    #[test]
+    fn postponed_league_form_replays_after_the_intervening_cup() {
+        let world = WorldGenesis::generate(42);
+        let mut expected = genesis(42, &world);
+        let mut actual = genesis(42, &world);
+        let mut state = goat_core::state::WorldState::new();
+        state.dated_calendar = true;
+        state.career_base_year = 2023;
+        let cal = state.chronology().unwrap();
+        let scheduled = crate::calendar::dated_fixture_day(cal, 1, 0);
+        let league = OrbitMatchRecord {
+            fixture: Some((124, scheduled + 6)),
+            ..rec(1, 0, 0, vec![credit(7, 2, 1)])
+        };
+        let cup = OrbitMatchRecord {
+            fixture: Some((153, scheduled + 3)),
+            ..rec(
+                1,
+                goat_core::competitions::EXTRA_ROUND | ((scheduled + 3) << 8),
+                0,
+                vec![credit(7, 0, -1)],
+            )
+        };
+        let mut wrong = genesis(42, &world);
+        apply_orbit_record(&mut wrong, &league);
+        apply_orbit_record(&mut wrong, &cup);
+        apply_orbit_record(&mut expected, &cup);
+        apply_orbit_record(&mut expected, &league);
+        apply_dated_records(&mut actual, 42, cal, 1, &[league, cup], &[]);
+        assert_ne!(wrong.form[7], expected.form[7]);
+        assert_eq!(actual.form[7], expected.form[7]);
+        assert_eq!(actual.career_apps[7], 2);
+        assert_eq!(actual.career_goals[7], 2);
     }
 
     #[test]
@@ -384,6 +420,7 @@ mod developed_replay_tests {
             );
         }
         let record = OrbitMatchRecord {
+            fixture: None,
             season: 2,
             round: 0,
             div: 0,
@@ -409,6 +446,7 @@ mod lived_replay_tests {
         let mut world = WorldGenesis::generate(42);
         let mut cache = crate::promotion::ReplayCache::new_lived(&world, 42);
         let records = [OrbitMatchRecord {
+            fixture: None,
             season: 1,
             round: 0,
             div: 0,
@@ -489,21 +527,27 @@ pub(crate) fn apply_dated_records(
     records: &[OrbitMatchRecord],
     loads: &[goat_core::history::NpcMatchLoad],
 ) {
-    let dates = loads
-        .iter()
-        .map(|l| ((l.pop_idx, l.fixture_id), l.epoch_day))
-        .collect::<std::collections::BTreeMap<_, _>>();
+    // Only legacy records need a workload lookup. Canonical records carry the date.
+    let mut legacy_dates = None;
     let mut credits = Vec::new();
     for record in records.iter().filter(|r| r.season == season) {
         for credit in &record.credits {
-            let day = if record.round & goat_core::competitions::EXTRA_ROUND != 0 {
+            let day = if let Some((_, day)) = record.fixture {
+                day
+            } else if record.round & goat_core::competitions::EXTRA_ROUND != 0 {
                 (record.round & !goat_core::competitions::EXTRA_ROUND) >> 8
             } else {
                 let round = (record.round as usize).min(crate::ROUNDS_PER_SEASON - 1);
                 let w = crate::round_to_week(round);
                 let slot = round - crate::week_to_rounds(w).start;
                 let id = crate::workload::league_fixture_id(seed, season, round, slot);
-                dates
+                legacy_dates
+                    .get_or_insert_with(|| {
+                        loads
+                            .iter()
+                            .map(|l| ((l.pop_idx, l.fixture_id), l.epoch_day))
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    })
                     .get(&(credit.pop_idx, id))
                     .copied()
                     .unwrap_or_else(|| crate::calendar::dated_fixture_day(calendar, season, round))
@@ -516,6 +560,7 @@ pub(crate) fn apply_dated_records(
         apply_orbit_record(
             pop,
             &OrbitMatchRecord {
+                fixture: None,
                 season,
                 round: 0,
                 div: 0,

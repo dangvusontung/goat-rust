@@ -514,12 +514,19 @@ fn build_career_fixtures(
 }
 fn training_intent(state: &WorldState, n: u32, gated: bool) -> Intent {
     if state.dated_calendar {
-        let next = state
+        let target = state.pc_epoch_day.saturating_add(n.saturating_mul(7));
+        let limit = state
             .next_dated_fixture()
-            .map(|(_, f)| f)
-            .map_or(state.pc_epoch_day + n * 7, |f| f.scheduled_day);
+            .map(|(_, f)| f.scheduled_day)
+            .or_else(|| {
+                state
+                    .chronology()
+                    .map(|c| c.frame(state.season_number).end_day)
+            });
         Intent::AdvanceToDate {
-            epoch_day: (state.pc_epoch_day + n * 7).min(next.max(state.pc_epoch_day)),
+            epoch_day: limit.map_or(state.pc_epoch_day, |day| {
+                target.min(day.max(state.pc_epoch_day))
+            }),
             train: true,
         }
     } else if gated {
@@ -3339,6 +3346,7 @@ fn build_orbit_record(
         });
     }
     goat_core::state::OrbitMatchRecord {
+        fixture: None,
         season,
         round,
         div: div_idx as u8,
@@ -5212,6 +5220,13 @@ fn prompt_or_exit(
     }
 }
 
+fn pc_fixture_today<'a>(
+    state: &'a WorldState,
+    world: &WorldGenesis,
+) -> Option<&'a goat_core::competitions::DatedFixture> {
+    goat_world::competitions::next_pc_fixture(state, world).filter(|f| f.day == state.pc_epoch_day)
+}
+
 /// Thin test adapter for the canonical dated competition subsystem.
 fn run_dated_competition_loop(
     lines: &mut impl Iterator<Item = io::Result<String>>,
@@ -5230,7 +5245,7 @@ fn run_dated_competition_loop(
                 return;
             }
         };
-        let fixture = goat_world::competitions::next_pc_fixture(&state, &world).cloned();
+        let fixture = pc_fixture_today(&state, &world).cloned();
         let Some(fixture) = fixture else {
             writeln!(
                 out,
@@ -5320,5 +5335,57 @@ fn run_dated_competition_loop(
                 return;
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod dated_menu_tests {
+    use super::*;
+
+    #[test]
+    fn july_fixture_is_not_playable_on_june_30() {
+        let world = WorldGenesis::generate(42);
+        let mut state = WorldState::new();
+        state.dated_calendar = true;
+        state.career_base_year = 2023;
+        let end = state.chronology().unwrap().frame(1).end_day;
+        state.pc_epoch_day = end;
+        state.pc_nationality = world.nation_name(0).to_owned();
+        let fixture = goat_core::competitions::DatedFixture {
+            id: 1,
+            workload_id: 1,
+            season: 1,
+            competition: 7,
+            region: 0,
+            round: 0,
+            slot: 0,
+            stage: 1,
+            leg: 1,
+            original_day: end + 3,
+            day: end + 3,
+            home: 0,
+            away: 1,
+            priority: 1,
+        };
+        state.competition_calendar = Some(goat_core::competitions::CompetitionCalendar {
+            fixtures: vec![fixture],
+            ..Default::default()
+        });
+        assert!(pc_fixture_today(&state, &world).is_none());
+        state.pc_epoch_day = end + 3;
+        assert_eq!(pc_fixture_today(&state, &world).unwrap().id, 1);
+    }
+
+    #[test]
+    fn oversized_training_request_is_capped_at_season_end() {
+        let mut state = WorldState::new();
+        state.dated_calendar = true;
+        state.career_base_year = 2023;
+        state.season_number = 1;
+        let end = state.chronology().unwrap().frame(1).end_day;
+        assert!(matches!(
+            training_intent(&state, u32::MAX, false),
+            Intent::AdvanceToDate { epoch_day, train: true } if epoch_day == end
+        ));
     }
 }

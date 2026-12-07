@@ -386,10 +386,10 @@ impl SimulationSession {
             }
             r.replay.population_mut().apply_fixture_dates(cal, season);
         }
-        if records
-            .iter()
-            .any(|rec| rec.round & goat_core::competitions::EXTRA_ROUND != 0)
-        {
+        if records.iter().any(|rec| {
+            rec.season == season
+                && (rec.fixture.is_some() || rec.round & goat_core::competitions::EXTRA_ROUND != 0)
+        }) {
             for (&idx, &(apps, goals, form)) in &r.originals {
                 let pop = r.replay.population_mut();
                 pop.career_apps[idx] = apps;
@@ -463,6 +463,7 @@ impl SimulationSession {
                 crate::orbit::apply_orbit_record(
                     pop,
                     &OrbitMatchRecord {
+                        fixture: None,
                         credits,
                         ..record.clone()
                     },
@@ -538,6 +539,7 @@ mod tests {
 
     fn record(season: u32, round: u32) -> OrbitMatchRecord {
         OrbitMatchRecord {
+            fixture: None,
             season,
             round,
             div: 0,
@@ -664,6 +666,7 @@ mod dated_tests {
             minutes: 30,
         }];
         let records = [OrbitMatchRecord {
+            fixture: None,
             season: 1,
             round: 0,
             div: 0,

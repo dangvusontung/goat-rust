@@ -581,10 +581,10 @@ impl ReplayCache {
         let season = self.resolved_through + 1;
         let elapsed_weeks = self.pop.season_end_week(season);
         let apps_before = self.pop.career_apps.clone();
-        if records
-            .iter()
-            .any(|r| r.round & goat_core::competitions::EXTRA_ROUND != 0)
-        {
+        if records.iter().any(|r| {
+            r.season == season
+                && (r.fixture.is_some() || r.round & goat_core::competitions::EXTRA_ROUND != 0)
+        }) {
             let calendar = self
                 .pop
                 .calendar_for_replay()

@@ -1661,6 +1661,7 @@ fn commit(
             state,
             Intent::RecordOrbitMatch {
                 record: OrbitMatchRecord {
+                    fixture: Some((f.id, f.day)),
                     season,
                     round: f.record_round(),
                     div,

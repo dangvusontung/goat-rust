@@ -21,6 +21,7 @@ fn main() {
     for round in 0..3 {
         if round > 0 {
             records.push(OrbitMatchRecord {
+                fixture: None,
                 season,
                 round: round - 1,
                 div: 0,

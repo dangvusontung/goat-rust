@@ -44,6 +44,11 @@ fn play(session: &mut SimulationSession, state: WorldState, world: &WorldGenesis
         .unwrap();
     assert_eq!(again.pc_season_matches, result.pc_season_matches);
     assert_eq!(again.npc_match_loads, result.npc_match_loads);
+    assert_eq!(again.orbit_records, result.orbit_records);
+    assert!(result
+        .orbit_records
+        .iter()
+        .any(|r| r.fixture == Some((f.id, f.day))));
     result
 }
 #[test]
@@ -67,6 +72,7 @@ fn dated_pc_match_is_idempotent_and_next_match_survives_save() {
     let save =
         goat_save::save::from_world_state_with_session(&state, &state.pc_display_view(), &mut warm);
     let loaded = goat_save::save::from_bytes(&goat_save::save::to_bytes(&save)).unwrap();
+    assert_eq!(loaded.orbit_records, state.orbit_records);
     let restored = goat_save::save::to_world_state(&loaded, &world);
     let mut resumed = goat_save::save::session_from_save(&loaded, &restored);
     assert_eq!(resumed.rebuild_count(), 0);
