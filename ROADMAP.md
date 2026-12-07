@@ -1,5 +1,46 @@
 # ROADMAP — Become the GOAT
 
+Latest core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
+NPC transfers run in summer/winter windows, academy entry is July 1, and dated
+registration/contracts survive replay and save/load. PC acceptance validates the
+live club/league and refreshes ranked deep scope. Layout 32 / checkpoint format 4.
+Milestones 4–5 are implemented within documented baseline policies; NPC expiry
+still automatically renews. Capacity/mobile measurements are milestone 6.
+Fresh TUI test careers use `--dated-competitions`; migrated SIM14 dated careers
+retain their annual market behavior.
+
+Local resume update: [derived-state checkpoint](docs/LOCAL-RESUME-CHECKPOINT.md) —
+optional exact cache in save layout 28, unchanged SIM13; canonical journals and
+fallback reconstruction retained. Long-career file measurements are recorded there.
+
+Previous core update: [v13 runtime journals and reactive NPC matches](docs/CORE-STEPS-2-3.md) —
+lossless runtime storage, exact replay, score/fatigue substitutions, NPC discipline
+and named keeper coverage; save layout 27/SIM13. Core roadmap milestones 2 and 3
+are implemented for autonomous dated league fixtures; SIM14 extends the dated calendar.
+
+Previous core update: [v11 five-season league coefficients](docs/LEAGUE-COEFFICIENTS.md) — normalized
+continental results, distinct cup entrants and ranked deep selection; save 25/SIM11.
+
+The current core enhancement sequence is recorded in
+[CORE-ENHANCEMENT-ROADMAP.md](docs/CORE-ENHANCEMENT-ROADMAP.md).
+
+Latest implementation: [v10 ranked deep leagues](docs/DEEP-LEAGUES.md) — PC league plus
+top 5, named NPC fixture minutes/credits, authoritative standings replay; save 25.
+
+Latest checkpoint (2026-10-06): [implemented v9 season chronology](docs/SEASON-CHRONOLOGY.md),
+15 August–30 June, continuous training/health and dated replay; save layout 24.
+Legacy factory descriptions below remain applicable to their compatibility paths.
+
+Current checkpoint: see [DEVELOPMENT-STATUS.md](docs/DEVELOPMENT-STATUS.md).
+Current direction: **complete the core simulation first; use the TUI for testing**.
+The proposed next milestone is [shared headless simulation](tasks/TASK-CORE-SHARED-SIMULATION.md).
+The [150-country expansion](tasks/TASK-CORE-150-COUNTRIES.md) is a separate backlog
+task. See [SIMULATION-AUDIT.md](docs/SIMULATION-AUDIT.md) before tuning more systems.
+The phase descriptions below are the original plan, not an implementation ledger.
+The current world target is **150 countries** (2026-10-05); the active post-merge
+career model currently contains 20, while the retained alternative contains 50.
+Calendar progression is live; weekly training remains canonical in `goat-core`.
+
 The whole game, built in 10 phases. Each phase has a **playable gate** — something you
 can do in `goat-tui` when it lands. `goat-tui` (and, added later, `goat-web`) exist as
 dev/testing harnesses for exercising and manually verifying the core; the actual shipping
@@ -73,6 +114,24 @@ rather than the inline fallback in `advance_week`.
 
 ## Explicitly out of scope (entire roadmap)
 
+Goalkeeper career, graphical renderers (2D/3D/Flutter), `goat-bridge` FFI, final tuning
+numbers (placeholders throughout, centralized in `tuning` modules), beat-library volume
+beyond the starter set, deeper relationship web. All parked per bible §11.
+
+Core realism checkpoint (2026-10-05): [v5 PC/NPC opportunity ledger](docs/PC-NPC-OPPORTUNITIES.md)
+implemented and measured, including role/chain/policy ablations and full-time
+dismissal continuation. [PC/NPC development history](docs/DEVELOPMENT-HISTORY.md)
+is implemented in v6. Shared weekly orchestration, realistic NPC drill schedules
+and mobile session caching remain pending; this does not mark every core phase complete.
+
+NPC enhancement (2026-10-06): [v7 individual health and drills](docs/NPC-INDIVIDUAL-LIFE.md)
+is implemented. Next: session replay cache/mobile measurements, then fixture-based
+NPC workload and role/familiarity development. The 150-country task remains deferred.
+
+Current update (2026-10-06): [v8 dated NPC fixture workload](docs/NPC-FIXTURE-WORKLOAD.md),
+SIM_VERSION 8 / save layout 23. Observed engine minutes override background
+plans; rest gaps and congestion affect energy and injury risk. Weekly training
+and 364/365-day clock differences remain documented limitations.
 Goalkeeper career, final tuning numbers (placeholders throughout, centralized in `tuning`
 modules), beat-library volume beyond the starter set, deeper relationship web. All parked
 per bible §11.

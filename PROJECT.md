@@ -1,5 +1,33 @@
 # Become the GOAT — Project Context Document
 
+Latest core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
+NPC transfers run in summer/winter windows, academy entry is July 1, and dated
+registration/contracts survive replay and save/load. PC acceptance validates the
+live club/league and refreshes ranked deep scope. Layout 30 / checkpoint format 3.
+Milestones 4–5 are implemented within documented baseline policies; NPC expiry
+still automatically renews. Capacity/mobile measurements are milestone 6.
+Fresh TUI test careers use `--dated-competitions`; migrated SIM14 dated careers
+retain their annual market behavior.
+
+Local resume update: [derived-state checkpoint](docs/LOCAL-RESUME-CHECKPOINT.md) —
+optional exact cache in save layout 28, unchanged SIM13; canonical journals and
+fallback reconstruction retained. Long-career file measurements are recorded there.
+
+Previous core update: [v13 runtime journals and reactive NPC matches](docs/CORE-STEPS-2-3.md) —
+lossless runtime storage, exact replay, score/fatigue substitutions, NPC discipline
+and named keeper coverage; save layout 27/SIM13. Core roadmap milestones 2 and 3
+are implemented for autonomous dated league fixtures; SIM14 extends the dated calendar.
+
+Previous core update: [v11 five-season league coefficients](docs/LEAGUE-COEFFICIENTS.md) — normalized
+continental results, distinct cup entrants and ranked deep selection; save 25/SIM11.
+
+Latest implementation: [v10 ranked deep leagues](docs/DEEP-LEAGUES.md) — PC league plus
+top 5, named NPC fixture minutes/credits, authoritative standings replay; save 25.
+
+Latest checkpoint (2026-10-06): [implemented v9 season chronology](docs/SEASON-CHRONOLOGY.md),
+15 August–30 June, continuous training/health and dated replay; save layout 24.
+Legacy factory descriptions below remain applicable to their compatibility paths.
+
 > **Purpose:** This file is a self-contained briefing for working on this project in
 > web-based AI coding environments (Kimi Code Web, Claude Code on the web, or any
 > cloud agent session). Import/paste it as project knowledge or instructions. It
@@ -114,12 +142,31 @@ scripts/world-sim.sh          # world/season sim harness
 
 ## 7. Current status
 
-All 10 roadmap phases have landed (through Phase 10 — life & money, retirement
-verdict, full-career loop). The full game is playable in `goat-tui` start to finish:
-academy at 16 → weeks/training → beat-driven matches → seasons → transfers/contracts
-→ legacy & pantheon → retirement verdict. Phase 3.5 (calendar + training wired into
-the live loop) is also done. Remaining work is tuning, beat-library volume, and the
-Flutter client (`goat-bridge`).
+**Development priority (2026-10-05): core simulation realism first.** The TUI
+is a testing adapter, not a presentation/product priority. Complete shared
+headless behavior before enhancing interfaces. See
+[`docs/SIMULATION-AUDIT.md`](docs/SIMULATION-AUDIT.md) for mechanics, evidence,
+realism gaps and the proposed core backlog.
+
+The career spine is playable in `goat-tui`: academy/first-team start at 16 →
+training → roster-driven league matches → seasons → contracts/transfers →
+legacy/pantheon → retirement. Calendar progression and pre-season are live;
+canonical training growth remains in `goat-core/week.rs`. The separate
+`goat-training` day-based model has its own tests but is not called by the TUI.
+Do not treat those independent training tests as live-loop integration evidence.
+
+**World target: 150 countries** (confirmed by the user on 2026-10-05).
+After the September merge, the active career path uses `WorldGenesis` with
+20 countries, 3 tiers each and 20 clubs per tier. The earlier 50-country
+`layout`/`worldgen` implementation remains in the repository but does not drive
+the career loop. Neither number represents the final target; expanding to 150
+requires an implementation task covering nation data, fixtures, saves and tests.
+
+The current continuation checkpoint and validation evidence are in
+[`docs/DEVELOPMENT-STATUS.md`](docs/DEVELOPMENT-STATUS.md). Remaining priorities
+are shared core orchestration, consistent accounting, representative headless
+season measurement and realism calibration;
+the web demo and Flutter bridge do not yet imply feature parity with the TUI.
 
 **Explicitly out of scope (parked, do not build unprompted):** goalkeeper career,
 graphical renderers, final tuning numbers, beat-library volume beyond the starter
@@ -145,3 +192,32 @@ set, deeper relationship web.
 4. If a change requires deviating from the design docs, say so out loud and wait
    for the user's call.
 5. Keep changes minimal and scoped; match existing code style.
+
+Current simulation update (2026-10-05): shared opportunity/conversion and PC/NPC
+attribute development are implemented via versioned entry points (SIM_VERSION 6, including full-time red-card continuation, PC/NPC opportunity accounting and dated development history).
+See [implementation report](docs/SHARED-SIMULATION-RUN.md) for validated runs,
+performance measurements, compatibility and remaining fidelity gaps.
+
+Controlled calibration: [400,000-fixture comparison](docs/MATCH-CALIBRATION.md)
+finds NPC resolutions close in mean goals, with PC participation still governed
+by separate scoring stakes. Shared PC/NPC opportunity accounting is now implemented in simulation version 5.
+
+Completed: [v5 shared PC/NPC opportunities](docs/PC-NPC-OPPORTUNITIES.md),
+460,000-fixture comparison, semantic non-goal narration, role/chain/policy
+ablations. [PC/NPC dated development history](docs/DEVELOPMENT-HISTORY.md) is now implemented in v6 (save layout 22), including incremental NPC projection. Mobile session caching and consistent season chronology are next; 150 countries remains deferred.
+
+Current update (2026-10-06): [v7 individual NPC training/health](docs/NPC-INDIVIDUAL-LIFE.md),
+SIM_VERSION 7, layout 22. Five-drill weekly policy, energy/recovery and seeded
+injury episodes feed promotion, selection and season availability. Core gate
+564 passed; whole-world 20-season cloud replay median 9.21 s, peak native RSS
+about 41.9 MiB. Mobile cache/device task and realistic fixture workload remain next.
+
+Current update (2026-10-06): [v8 dated NPC fixture workload](docs/NPC-FIXTURE-WORKLOAD.md),
+SIM_VERSION 8 / save layout 23. Observed engine minutes override background
+plans; rest gaps and congestion affect energy and injury risk. Weekly training
+and 364/365-day clock differences remain documented limitations.
+
+Latest: [retained deep/light session](docs/DEEP-LIGHT-SESSION.md) implemented in core and live
+league adapter. Incremental journal synchronization preserves v8 fresh replay;
+no save-layout or simulation-version bump. Orbit policy, chronology and 200k
+capacity validation remain pending.

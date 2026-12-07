@@ -5,6 +5,9 @@
 //! Version: u32 (4 bytes) — the LAYOUT version.
 //! Then all fields as little-endian primitives.
 
+#[path = "workload_codec.rs"]
+mod workload_codec;
+
 use goat_core::{attrs::NUM_ATTRS, player::PlayerView, roles::NUM_ROLES, state::WorldState};
 use std::io;
 use std::path::Path;
@@ -78,8 +81,17 @@ pub const MAGIC: &[u8; 4] = b"GOAT";
 /// PA2 M4). Both parent lines tail-appended different fields under the same
 /// version numbers (local v8–v13 vs remote v8–v20), so neither parent's old
 /// saves are readable — pre-21 saves also fail the SIM_VERSION gate anyway.
-/// v22 stores the season banking flag in the retirement byte.
-pub const VERSION: u32 = 22;
+/// v22 adds factual PC development/health history before the simulation trailer.
+/// v23 adds observed per-fixture NPC workload (dated minutes).
+/// v24 adds Gregorian chronology selection and sparse fixture date overrides.
+// v25 adds dated deep-scope decisions and authoritative NPC fixture scorelines.
+/// v26 encodes workload rows with a lossless fixture dictionary.
+/// v27 adds the NPC match-model choice and discipline journal.
+/// v29 adds canonical dated competition progress before the optional checkpoint.
+/// v30 adds dated-market policy and PC registration/contract decisions.
+/// v31 adds fixture identity and actual dates to NPC appearance records.
+/// v32 persists season banking in the retirement flags.
+pub const VERSION: u32 = 32;
 
 /// The SIMULATION-BEHAVIOUR version — independent of the layout VERSION above.
 /// Bump this whenever a change alters sim outcomes without changing the binary layout
@@ -90,11 +102,39 @@ pub const VERSION: u32 = 22;
 /// save-versioning decision (decision list §3) exists to prevent.
 /// 1: ceiling-lottery restore (origin/main). 2: the PA2/origin-main merge —
 /// the merged tree's sim behaviour differs from both parents.
-pub const SIM_VERSION: u32 = 2;
+/// 3: shared opportunity/conversion and per-attribute NPC development.
+/// 4: PC dismissal continues NPC play to full time with manpower effects.
+/// 5: PC/NPC team opportunity ledger and shared finishing conversion.
+/// 6: dated development exposure and PC history.
+/// 7: individual NPC training, accumulated energy and sampled injuries.
+/// 8: dated fixture minutes, recovery gaps and congestion risk.
+/// 9: explicit Gregorian club season August 15–June 30 and continuous summer.
+/// 10: authoritative NPC deep league fixtures and standings.
+/// 11: rolling continental coefficients and disjoint ranked cup entrants.
+/// 12: dated rest recovery uses its actual elapsed-week endpoint.
+/// 13: reactive NPC matches, named keeping and dated competition discipline.
+/// v14 opts in to dated all-competition outcomes and named PC squads. SIM13 saves
+/// without competition progress retain their frozen legacy paths; old derived
+/// checkpoint format 1 is discarded and rebuilt once.
+/// 15: dated registration, transfer windows, contracts and academy intake. SIM14
+/// dated saves retain annual markets; derived format 2 is rebuilt once.
+pub const SIM_VERSION: u32 = 15;
 
 /// All the path-dependent data that must be persisted across save/load.
 #[derive(Debug, Clone)]
 pub struct SaveData {
+    pub competition_calendar: Option<goat_core::competitions::CompetitionCalendar>,
+    /// Optional disposable derived-state cache; canonical journals remain authoritative.
+    pub resume_checkpoint: Vec<u8>,
+    pub pc_development_history: goat_core::history::DevelopmentHistory,
+    pub dated_calendar: bool,
+    pub deep_scopes: Vec<goat_core::deep::DeepScope>,
+    pub deep_results: Vec<goat_core::deep::DeepFixtureResult>,
+    pub pc_played_fixture_ids: Vec<u64>,
+    pub fixture_reschedules: Vec<(u64, u32)>,
+    pub npc_match_loads: Vec<goat_core::history::NpcMatchLoad>,
+    pub npc_cards: Vec<goat_core::discipline::NpcCardEvent>,
+    pub realistic_npc: bool,
     // ── World seed ────────────────────────────────────────────────────────────
     pub world_seed: u64,
     // ── PC creation ───────────────────────────────────────────────────────────
@@ -288,6 +328,8 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
     let routine_intensity: u8 = state.pc_routine.intensity as u8;
 
     SaveData {
+        competition_calendar: state.competition_calendar.clone(),
+        resume_checkpoint: Vec::new(),
         world_seed: state.world_seed,
         pc_name: view.name.clone(),
         pc_position: state.pc_position,
@@ -297,7 +339,11 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_current_attrs: current_attrs,
         pc_familiarity: familiarity_bytes,
         pc_familiarity_xp: familiarity_xp,
-        pc_age_weeks: view.age_weeks,
+        pc_age_weeks: if state.dated_calendar {
+            state.players.get_age_weeks(state.pc_player_id.unwrap())
+        } else {
+            view.age_weeks
+        },
         pc_energy: view.energy.to_raw(),
         pc_injury_weeks: view.injury_weeks,
         routine_attrs,
@@ -380,7 +426,108 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_manager_favor: state.pc_manager_favor,
         orbit_records: state.orbit_records.clone(),
         pc_injury_return_week: state.pc_injury_return_week,
+        pc_development_history: state.pc_development_history.clone(),
+        npc_match_loads: state.npc_match_loads.clone(),
+        npc_cards: state.npc_cards.clone(),
+        realistic_npc: state.realistic_npc,
+        dated_calendar: state.dated_calendar,
+        deep_scopes: state.deep_scopes.clone(),
+        deep_results: state.deep_results.clone(),
+        pc_played_fixture_ids: state.pc_played_fixture_ids.clone(),
+        fixture_reschedules: state
+            .pc_season_fixtures
+            .iter()
+            .filter(|f| state.dated_calendar && f.scheduled_day != f.original_day)
+            .map(|f| (f.id, f.scheduled_day))
+            .collect(),
     }
+}
+
+// Fixed-width rows: 38 bytes/week and 9 bytes/health event. Strict reads prevent
+// truncated counts from allocating huge buffers or silently losing dated history.
+fn write_history(v: &mut Vec<u8>, h: &goat_core::history::DevelopmentHistory) {
+    push_u32(v, h.weeks.len() as u32);
+    for w in &h.weeks {
+        for n in [w.epoch_day, w.age_weeks, w.focus_mask] {
+            push_u32(v, n);
+        }
+        v.push(w.requested_intensity);
+        v.push(w.effective_intensity);
+        for n in [w.facilities, w.energy_before, w.energy_after] {
+            push_i32(v, n.to_raw());
+        }
+        push_u32(v, w.injury_before);
+        push_u32(v, w.injury_after);
+        push_i32(v, w.total_attribute_delta.to_raw());
+    }
+    push_u32(v, h.health.len() as u32);
+    for e in &h.health {
+        push_u32(v, e.epoch_day);
+        v.push(e.kind);
+        push_u32(v, e.remaining_weeks);
+    }
+    push_u32(v, h.matches.len() as u32);
+    for m in &h.matches {
+        push_u32(v, m.epoch_day);
+        for n in [m.energy_before, m.energy_after, m.energy_cost] {
+            push_i32(v, n.to_raw());
+        }
+        push_u32(v, m.injury_before);
+        push_u32(v, m.injury_after);
+    }
+}
+fn read_history(
+    b: &[u8],
+    cur: &mut usize,
+) -> Result<goat_core::history::DevelopmentHistory, SaveError> {
+    use goat_core::history::{DevelopmentHistory, HealthEvent, TrainingWeek};
+    use goat_fixed::Fixed;
+    let n = read_u32(b, cur)? as usize;
+    if n > b.len().saturating_sub(*cur) / 38 {
+        return Err(SaveError::Corrupt("truncated development history"));
+    }
+    let mut h = DevelopmentHistory::default();
+    for _ in 0..n {
+        h.weeks.push(TrainingWeek {
+            epoch_day: read_u32(b, cur)?,
+            age_weeks: read_u32(b, cur)?,
+            focus_mask: read_u32(b, cur)?,
+            requested_intensity: read_u8(b, cur)?,
+            effective_intensity: read_u8(b, cur)?,
+            facilities: Fixed::raw(read_i32(b, cur)?),
+            energy_before: Fixed::raw(read_i32(b, cur)?),
+            energy_after: Fixed::raw(read_i32(b, cur)?),
+            injury_before: read_u32(b, cur)?,
+            injury_after: read_u32(b, cur)?,
+            total_attribute_delta: Fixed::raw(read_i32(b, cur)?),
+        });
+    }
+    let n = read_u32(b, cur)? as usize;
+    if n > b.len().saturating_sub(*cur) / 9 {
+        return Err(SaveError::Corrupt("truncated development history"));
+    }
+    for _ in 0..n {
+        h.health.push(HealthEvent {
+            epoch_day: read_u32(b, cur)?,
+            kind: read_u8(b, cur)?,
+            remaining_weeks: read_u32(b, cur)?,
+        });
+    }
+    let n = read_u32(b, cur)? as usize;
+    if n > b.len().saturating_sub(*cur) / 24 {
+        return Err(SaveError::Corrupt("truncated match history"));
+    }
+    for _ in 0..n {
+        h.matches.push(goat_core::history::MatchWorkload {
+            epoch_day: read_u32(b, cur)?,
+            energy_before: Fixed::raw(read_i32(b, cur)?),
+            energy_after: Fixed::raw(read_i32(b, cur)?),
+            energy_cost: Fixed::raw(read_i32(b, cur)?),
+            injury_before: read_u32(b, cur)?,
+            injury_after: read_u32(b, cur)?,
+        });
+    }
+    Ok(h)
 }
 
 fn encode_managers(managers: &[goat_core::state::ManagerState]) -> Vec<u8> {
@@ -533,10 +680,42 @@ fn decode_peers(blob: &[u8]) -> Vec<goat_core::state::PeerState> {
     peers
 }
 
+/// Write a complete local save, then atomically replace the previous file.
+/// Encoding or write failures leave the previous save intact.
 pub fn save_to_file(data: &SaveData, path: impl AsRef<Path>) -> Result<(), SaveError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let path = path.as_ref();
     let bytes = to_bytes(data);
-    std::fs::write(path, bytes)?;
-    Ok(())
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "save path needs a filename"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(SaveError::from)
 }
 
 pub fn load_from_file(path: impl AsRef<Path>) -> Result<SaveData, SaveError> {
@@ -757,6 +936,47 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_manager_favor = data.pc_manager_favor;
     state.orbit_records = data.orbit_records.clone();
     state.pc_injury_return_week = data.pc_injury_return_week;
+    state.pc_development_history = data.pc_development_history.clone();
+    state.npc_match_loads = data.npc_match_loads.clone();
+    state.npc_cards = data.npc_cards.clone();
+    state.realistic_npc = data.realistic_npc;
+    state.dated_calendar = data.dated_calendar;
+    state.competition_calendar = data.competition_calendar.clone();
+    state.deep_scopes = data.deep_scopes.clone();
+    state.deep_results = data.deep_results.clone();
+    state.pc_played_fixture_ids = data.pc_played_fixture_ids.clone();
+    if data.dated_calendar && data.season_number > 0 {
+        let c = goat_core::chronology::Chronology::new(data.career_base_year);
+        state.pc_season_fixtures = (0..goat_world::fixtures::ROUNDS_PER_SEASON)
+            .map(|round| {
+                let w = goat_world::calendar::round_to_week(round);
+                let slot = round - goat_world::calendar::week_to_rounds(w).start;
+                let id = goat_world::workload::league_fixture_id(
+                    data.world_seed,
+                    data.season_number,
+                    round,
+                    slot,
+                );
+                let original_day =
+                    goat_world::calendar::dated_fixture_day(c, data.season_number, round);
+                let scheduled_day = data
+                    .fixture_reschedules
+                    .iter()
+                    .find(|(key, _)| *key == id)
+                    .map_or(original_day, |(_, day)| *day);
+                goat_calendar::Fixture {
+                    id,
+                    competition_id: goat_core::calendar_loop::LEAGUE_COMPETITION_ID,
+                    scheduled_day,
+                    original_day,
+                    is_orbit: true,
+                    importance: goat_calendar::FixtureImportance::League,
+                    leg_for_id: None,
+                }
+            })
+            .collect();
+    }
+
     for (i, &(q, w)) in data.pc_personal_staff.iter().enumerate() {
         state.pc_personal_staff[i] = goat_core::staff::PersonalStaff {
             quality: q,
@@ -928,18 +1148,96 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
         push_u32(&mut v, rec.season);
         push_u32(&mut v, rec.round);
         v.push(rec.div);
-        push_u32(&mut v, rec.credits.len() as u32);
-        for c in &rec.credits {
-            push_u32(&mut v, c.pop_idx);
-            v.push(c.goals);
-            v.push(c.assists);
-            v.push(c.result as u8);
+        workload_codec::write_credits(&mut v, &rec.credits);
+        v.push(u8::from(rec.fixture.is_some()));
+        if let Some((id, day)) = rec.fixture {
+            push_u64(&mut v, id);
+            push_u32(&mut v, day);
         }
     }
     // v21+ (merge): PA2 M4 substitutions (0 = None)
     push_u32(&mut v, d.pc_injury_return_week.unwrap_or(0));
+    // Empty history costs zero bytes and preserves the frozen empty-save fixtures.
+    if !d.pc_development_history.weeks.is_empty()
+        || !d.pc_development_history.health.is_empty()
+        || !d.pc_development_history.matches.is_empty()
+    {
+        push_u32(&mut v, 0x4853_5459); // HSTY tagged extension
+        write_history(&mut v, &d.pc_development_history);
+    }
     // v20+ — simulation-behaviour version (one trailing u32). Always the CURRENT
     // constant on write; the guard lives in `from_bytes`.
+    if !d.npc_match_loads.is_empty() {
+        push_u32(&mut v, 0x4E4C_4F44); // NLOD extension
+        workload_codec::write(&mut v, &d.npc_match_loads);
+    }
+    if d.dated_calendar {
+        push_u32(&mut v, 0x4341_4C39);
+        push_u32(&mut v, 1);
+        push_u32(&mut v, d.fixture_reschedules.len() as u32);
+        for &(id, day) in &d.fixture_reschedules {
+            push_u64(&mut v, id);
+            push_u32(&mut v, day);
+        }
+        push_u32(&mut v, d.pc_played_fixture_ids.len() as u32);
+        for id in &d.pc_played_fixture_ids {
+            push_u64(&mut v, *id);
+        }
+    }
+    if !d.deep_scopes.is_empty() || !d.deep_results.is_empty() {
+        push_u32(&mut v, 0x4445_4550);
+        push_u32(&mut v, d.deep_scopes.len() as u32);
+        for scope in &d.deep_scopes {
+            push_u32(&mut v, scope.season);
+            push_u32(&mut v, scope.epoch_day);
+            push_u32(&mut v, scope.pc_league);
+            push_u32(&mut v, scope.pc_club);
+            push_u32(&mut v, scope.leagues.len() as u32);
+            for &league in &scope.leagues {
+                push_u32(&mut v, league);
+            }
+        }
+        push_u32(&mut v, d.deep_results.len() as u32);
+        for r in &d.deep_results {
+            for value in [
+                r.season,
+                r.round,
+                r.league,
+                r.epoch_day,
+                r.home,
+                r.away,
+                r.home_goals,
+                r.away_goals,
+            ] {
+                push_u32(&mut v, value);
+            }
+        }
+    }
+    if d.realistic_npc || !d.npc_cards.is_empty() {
+        push_u32(&mut v, 0x4E50_4344);
+        v.push(u8::from(d.realistic_npc));
+        push_u32(&mut v, d.npc_cards.len() as u32);
+        for card in &d.npc_cards {
+            push_u32(&mut v, card.season);
+            push_u32(&mut v, card.competition_id);
+            push_u32(&mut v, card.pop_idx);
+            push_u64(&mut v, card.fixture_id);
+            push_u32(&mut v, card.epoch_day);
+            v.push(card.minute);
+            v.push(card.kind);
+        }
+    }
+    if let Some(cal) = &d.competition_calendar {
+        let bytes = goat_world::competitions::encode_calendar(cal);
+        push_u32(&mut v, 0x434F_4D50);
+        push_u32(&mut v, bytes.len() as u32);
+        v.extend_from_slice(&bytes);
+    }
+    if !d.resume_checkpoint.is_empty() {
+        push_u32(&mut v, 0x4350_4B54);
+        push_u32(&mut v, d.resume_checkpoint.len() as u32);
+        v.extend_from_slice(&d.resume_checkpoint);
+    }
     push_u32(&mut v, SIM_VERSION);
     v
 }
@@ -950,8 +1248,15 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
 /// This is the GUARDED entry point: it enforces the `SIM_VERSION` check. Use
 /// `from_bytes_layout_only` only for layout-migration tests / future migration tooling.
 pub fn from_bytes(b: &[u8]) -> Result<SaveData, SaveError> {
-    let (data, sim_version) = parse(b)?;
-    if sim_version != SIM_VERSION {
+    let (data, sim_version) = parse(b, true)?;
+    if sim_version != SIM_VERSION
+        && !((sim_version == 13 && data.competition_calendar.is_none())
+            || (sim_version == 14
+                && data
+                    .competition_calendar
+                    .as_ref()
+                    .is_none_or(|cal| !cal.market_enabled)))
+    {
         return Err(SaveError::SimVersionMismatch {
             found: sim_version,
             expected: SIM_VERSION,
@@ -965,11 +1270,11 @@ pub fn from_bytes(b: &[u8]) -> Result<SaveData, SaveError> {
 /// v8–v19 tail-append migration logic stays exercised by its round-trip tests.
 /// Never wire this into a load path players can reach.
 pub fn from_bytes_layout_only(b: &[u8]) -> Result<SaveData, SaveError> {
-    Ok(parse(b)?.0)
+    Ok(parse(b, false)?.0)
 }
 
 /// Inner parser: returns the data plus the save's sim_version (0 for pre-v20 layouts).
-fn parse(b: &[u8]) -> Result<(SaveData, u32), SaveError> {
+fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
     if b.len() < 8 {
         return Err(SaveError::Corrupt("too short"));
     }
@@ -1099,7 +1404,7 @@ fn parse(b: &[u8]) -> Result<(SaveData, u32), SaveError> {
     let pc_lifestyle = read_u8(b, &mut cur).unwrap_or(1);
     let retirement_flags = read_u8(b, &mut cur).unwrap_or(0);
     let pc_retired = retirement_flags & 1 != 0;
-    let pc_season_banked = if ver >= 22 {
+    let pc_season_banked = if ver >= 32 {
         retirement_flags & 2 != 0
     } else {
         season_number > 0 && pc_seasons_played >= season_number
@@ -1216,26 +1521,44 @@ fn parse(b: &[u8]) -> Result<(SaveData, u32), SaveError> {
                     read_u8(b, &mut cur),
                     read_u32(b, &mut cur),
                 ) else {
+                    if ver >= 26 {
+                        return Err(SaveError::Corrupt("truncated NPC credit record"));
+                    }
                     break;
                 };
-                let mut credits = Vec::with_capacity(n_credits as usize);
-                for _ in 0..n_credits {
-                    let (Ok(pop_idx), Ok(goals), Ok(assists), Ok(result)) = (
-                        read_u32(b, &mut cur),
-                        read_u8(b, &mut cur),
-                        read_u8(b, &mut cur),
-                        read_u8(b, &mut cur),
-                    ) else {
-                        break;
-                    };
-                    credits.push(goat_core::state::NpcMatchCredit {
-                        pop_idx,
-                        goals,
-                        assists,
-                        result: result as i8,
-                    });
-                }
+                let credits = if ver >= 26 {
+                    workload_codec::read_credits(b, &mut cur, n_credits)?
+                } else {
+                    let mut credits = Vec::with_capacity(n_credits as usize);
+                    for _ in 0..n_credits {
+                        let (Ok(pop_idx), Ok(goals), Ok(assists), Ok(result)) = (
+                            read_u32(b, &mut cur),
+                            read_u8(b, &mut cur),
+                            read_u8(b, &mut cur),
+                            read_u8(b, &mut cur),
+                        ) else {
+                            break;
+                        };
+                        credits.push(goat_core::state::NpcMatchCredit {
+                            pop_idx,
+                            goals,
+                            assists,
+                            result: result as i8,
+                        });
+                    }
+                    credits
+                };
+                let fixture = if ver >= 31 {
+                    match read_u8(b, &mut cur)? {
+                        0 => None,
+                        1 => Some((read_u64(b, &mut cur)?, read_u32(b, &mut cur)?)),
+                        _ => return Err(SaveError::Corrupt("invalid NPC credit fixture tag")),
+                    }
+                } else {
+                    None
+                };
                 orbit_records.push(goat_core::state::OrbitMatchRecord {
+                    fixture,
                     season,
                     round,
                     div,
@@ -1262,6 +1585,255 @@ fn parse(b: &[u8]) -> Result<(SaveData, u32), SaveError> {
         (false, 0, 0, Default::default(), 50, 50, Vec::new(), None)
     };
 
+    let has_history = ver >= 22
+        && b.get(cur..cur + 4)
+            .is_some_and(|tag| tag == 0x4853_5459u32.to_le_bytes());
+    let pc_development_history = if has_history {
+        cur += 4;
+        match read_history(b, &mut cur) {
+            Ok(history) => history,
+            Err(err) if strict_history => return Err(err),
+            Err(_) => Default::default(),
+        }
+    } else {
+        Default::default()
+    };
+
+    let mut npc_match_loads = Vec::new();
+    if ver >= 23
+        && b.get(cur..cur + 4)
+            .is_some_and(|tag| tag == 0x4E4C_4F44u32.to_le_bytes())
+    {
+        cur += 4;
+        if ver >= 26 {
+            npc_match_loads = workload_codec::read(b, &mut cur)?;
+        } else {
+            let n = read_u32(b, &mut cur)? as usize;
+            if n > b.len().saturating_sub(cur) / 24 {
+                return Err(SaveError::Corrupt("truncated NPC workload"));
+            }
+            for _ in 0..n {
+                let competition_id = read_u32(b, &mut cur)?;
+                let pop_idx = read_u32(b, &mut cur)?;
+                let fixture_id = read_u64(b, &mut cur)?;
+                let epoch_day = read_u32(b, &mut cur)?;
+                let minutes = read_u32(b, &mut cur)?;
+                if minutes > 120 || competition_id == 0 {
+                    return Err(SaveError::Corrupt("invalid NPC minutes"));
+                }
+                npc_match_loads.push(goat_core::history::NpcMatchLoad {
+                    competition_id,
+                    pop_idx,
+                    fixture_id,
+                    epoch_day,
+                    minutes: minutes as u16,
+                });
+            }
+        }
+    }
+
+    let mut fixture_reschedules = Vec::new();
+    let mut pc_played_fixture_ids = Vec::new();
+    let dated_calendar = if ver >= 24
+        && b.get(cur..cur + 4)
+            .is_some_and(|t| t == 0x4341_4C39u32.to_le_bytes())
+    {
+        cur += 4;
+        if read_u32(b, &mut cur)? != 1 {
+            return Err(SaveError::Corrupt("invalid chronology model"));
+        }
+        if !(1..=9999).contains(&career_base_year) {
+            return Err(SaveError::Corrupt("invalid calendar year"));
+        }
+        let n = read_u32(b, &mut cur)? as usize;
+        if n > b.len().saturating_sub(cur) / 12 {
+            return Err(SaveError::Corrupt("truncated fixture dates"));
+        }
+        for _ in 0..n {
+            fixture_reschedules.push((read_u64(b, &mut cur)?, read_u32(b, &mut cur)?));
+        }
+        let n = read_u32(b, &mut cur)? as usize;
+        if n > goat_world::fixtures::ROUNDS_PER_SEASON || n > b.len().saturating_sub(cur) / 8 {
+            return Err(SaveError::Corrupt("invalid played fixture count"));
+        }
+        for _ in 0..n {
+            let id = read_u64(b, &mut cur)?;
+            if pc_played_fixture_ids.contains(&id) {
+                return Err(SaveError::Corrupt("duplicate played fixture"));
+            }
+            pc_played_fixture_ids.push(id);
+        }
+        true
+    } else {
+        false
+    };
+    let mut deep_scopes = Vec::new();
+    let mut deep_results = Vec::new();
+    if ver >= 25
+        && b.get(cur..cur + 4)
+            .is_some_and(|t| t == 0x4445_4550u32.to_le_bytes())
+    {
+        cur += 4;
+        if !dated_calendar {
+            return Err(SaveError::Corrupt("deep sim needs chronology"));
+        }
+        let n = read_u32(b, &mut cur)? as usize;
+        if n > b.len().saturating_sub(cur) / 20 {
+            return Err(SaveError::Corrupt("truncated deep scopes"));
+        }
+        for _ in 0..n {
+            let season = read_u32(b, &mut cur)?;
+            let epoch_day = read_u32(b, &mut cur)?;
+            let pc_league = read_u32(b, &mut cur)?;
+            let pc_club = read_u32(b, &mut cur)?;
+            let count = read_u32(b, &mut cur)? as usize;
+            if count > goat_world::world::NUM_DIVISIONS || count > b.len().saturating_sub(cur) / 4 {
+                return Err(SaveError::Corrupt("invalid deep scope size"));
+            }
+            let mut leagues = Vec::new();
+            for _ in 0..count {
+                leagues.push(read_u32(b, &mut cur)?);
+            }
+            if season == 0
+                || season > season_number
+                || epoch_day > pc_epoch_day
+                || pc_league >= goat_world::world::NUM_DIVISIONS as u32
+                || pc_club >= goat_world::world::NUM_CLUBS as u32
+                || !leagues.contains(&pc_league)
+                || leagues.windows(2).any(|v| v[0] >= v[1])
+                || leagues
+                    .iter()
+                    .any(|&id| id >= goat_world::world::NUM_DIVISIONS as u32)
+            {
+                return Err(SaveError::Corrupt("invalid deep scope"));
+            }
+            deep_scopes.push(goat_core::deep::DeepScope {
+                season,
+                epoch_day,
+                pc_league,
+                pc_club,
+                leagues,
+            });
+        }
+        let n = read_u32(b, &mut cur)? as usize;
+        if n > b.len().saturating_sub(cur) / 32 {
+            return Err(SaveError::Corrupt("truncated deep scores"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..n {
+            let r = goat_core::deep::DeepFixtureResult {
+                season: read_u32(b, &mut cur)?,
+                round: read_u32(b, &mut cur)?,
+                league: read_u32(b, &mut cur)?,
+                epoch_day: read_u32(b, &mut cur)?,
+                home: read_u32(b, &mut cur)?,
+                away: read_u32(b, &mut cur)?,
+                home_goals: read_u32(b, &mut cur)?,
+                away_goals: read_u32(b, &mut cur)?,
+            };
+            if r.season == 0
+                || r.season > season_number
+                || r.epoch_day > pc_epoch_day
+                || r.round >= goat_world::ROUNDS_PER_SEASON as u32
+                || r.league >= goat_world::world::NUM_DIVISIONS as u32
+                || r.home >= goat_world::world::NUM_CLUBS as u32
+                || r.away >= goat_world::world::NUM_CLUBS as u32
+                || r.home == r.away
+                || !seen.insert(r.key())
+            {
+                return Err(SaveError::Corrupt("invalid deep score"));
+            }
+            deep_results.push(r);
+        }
+    }
+    let mut npc_cards = Vec::new();
+    let mut realistic_npc = false;
+    if ver >= 27
+        && b.get(cur..cur + 4)
+            .is_some_and(|t| t == 0x4E50_4344u32.to_le_bytes())
+    {
+        cur += 4;
+        let mode = read_u8(b, &mut cur)?;
+        if mode > 1 {
+            return Err(SaveError::Corrupt("invalid NPC model"));
+        }
+        realistic_npc = mode == 1;
+        let count = read_u32(b, &mut cur)? as usize;
+        if count > b.len().saturating_sub(cur) / 26 {
+            return Err(SaveError::Corrupt("truncated NPC cards"));
+        }
+        let mut seen_cards = std::collections::BTreeSet::new();
+        let mut last_key = None;
+        for _ in 0..count {
+            let card = goat_core::discipline::NpcCardEvent {
+                season: read_u32(b, &mut cur)?,
+                competition_id: read_u32(b, &mut cur)?,
+                pop_idx: read_u32(b, &mut cur)?,
+                fixture_id: read_u64(b, &mut cur)?,
+                epoch_day: read_u32(b, &mut cur)?,
+                minute: read_u8(b, &mut cur)?,
+                kind: read_u8(b, &mut cur)?,
+            };
+            if card.season == 0
+                || card.competition_id == 0
+                || !(1..=90).contains(&card.minute)
+                || card.kind > 2
+            {
+                return Err(SaveError::Corrupt("invalid NPC card"));
+            }
+            let key = (
+                card.epoch_day,
+                card.fixture_id,
+                card.minute,
+                card.pop_idx,
+                card.kind,
+            );
+            if last_key.is_some_and(|previous| key < previous)
+                || !seen_cards.insert((card.pop_idx, card.fixture_id, card.minute, card.kind))
+            {
+                return Err(SaveError::Corrupt("unordered or duplicate NPC cards"));
+            }
+            last_key = Some(key);
+            npc_cards.push(card);
+        }
+    }
+    let mut competition_calendar = None;
+    if ver >= 29
+        && b.get(cur..cur + 4)
+            .is_some_and(|tag| tag == 0x434F_4D50u32.to_le_bytes())
+    {
+        cur += 4;
+        let count = read_u32(b, &mut cur)? as usize;
+        if count > goat_world::checkpoint::MAX_BYTES
+            || count > b.len().saturating_sub(cur).saturating_sub(4)
+        {
+            return Err(SaveError::Corrupt("invalid competition calendar size"));
+        }
+        competition_calendar = Some(
+            if ver >= 30 {
+                goat_world::competitions::decode_calendar(&b[cur..cur + count])
+            } else {
+                goat_world::competitions::decode_calendar_v14(&b[cur..cur + count])
+            }
+            .ok_or(SaveError::Corrupt("invalid competition progress"))?,
+        );
+        cur += count;
+    }
+    let mut resume_checkpoint = Vec::new();
+    if ver >= 28
+        && b.get(cur..cur + 4)
+            .is_some_and(|tag| tag == 0x4350_4B54u32.to_le_bytes())
+    {
+        cur += 4;
+        let count = read_u32(b, &mut cur)? as usize;
+        if count > goat_world::checkpoint::MAX_BYTES
+            || count > b.len().saturating_sub(cur).saturating_sub(4)
+        {
+            return Err(SaveError::Corrupt("invalid resume checkpoint size"));
+        }
+        resume_checkpoint.extend_from_slice(&b[cur..cur + count]);
+        cur += count;
+    }
     // Sim-behaviour version (v20+). The field only EXISTS in v20+ layouts: for older
     // layout tags the cursor isn't at the trailer, so we must not read there at all —
     // a pre-20 save's sim_version is definitionally 0 (unknown/legacy semantics).
@@ -1274,6 +1846,17 @@ fn parse(b: &[u8]) -> Result<(SaveData, u32), SaveError> {
 
     Ok((
         SaveData {
+            competition_calendar,
+            resume_checkpoint,
+            pc_development_history,
+            npc_match_loads,
+            npc_cards,
+            realistic_npc,
+            dated_calendar,
+            deep_scopes,
+            deep_results,
+            pc_played_fixture_ids,
+            fixture_reschedules,
             world_seed,
             pc_name,
             pc_position,
@@ -1428,4 +2011,27 @@ fn read_str(b: &[u8], cur: &mut usize) -> Result<String, SaveError> {
         .to_string();
     *cur += len;
     Ok(s)
+}
+
+/// Save the synchronized headless session as an optional local checkpoint.
+/// Seed/journals remain present, so old saves and invalid caches can use full replay.
+pub fn from_world_state_with_session(
+    state: &WorldState,
+    view: &PlayerView,
+    session: &mut goat_world::session::SimulationSession,
+) -> SaveData {
+    let checkpoint = session.resume_checkpoint(state).unwrap_or_default();
+    let mut data = from_world_state(state, view);
+    data.resume_checkpoint = checkpoint;
+    data
+}
+
+/// Restore a disposable cache when available; invalid/missing caches use normal replay.
+pub fn session_from_save(
+    data: &SaveData,
+    state: &WorldState,
+) -> goat_world::session::SimulationSession {
+    let mut session = goat_world::session::SimulationSession::new();
+    session.restore_checkpoint(state, &data.resume_checkpoint);
+    session
 }

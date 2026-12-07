@@ -50,7 +50,10 @@ pub fn apply_orbit_record(pop: &mut Population, rec: &OrbitMatchRecord) {
 pub fn season_overlay(records: &[OrbitMatchRecord], season: u32) -> Option<OrbitSeasonOverlay> {
     let mut overlay = OrbitSeasonOverlay::default();
     let mut any = false;
-    for rec in records.iter().filter(|r| r.season == season) {
+    for rec in records
+        .iter()
+        .filter(|r| r.season == season && r.round & goat_core::competitions::EXTRA_ROUND == 0)
+    {
         any = true;
         let div = rec.div as usize;
         if !overlay.divs.contains(&div) {
@@ -76,9 +79,142 @@ pub fn rebuild_population(
     season: u32,
     records: &[OrbitMatchRecord],
 ) -> Population {
+    rebuild_population_model(world_seed, season, records, false)
+}
+
+/// Frozen constant-exposure replay (versions 3–5).
+pub fn rebuild_population_shared(
+    world_seed: u64,
+    season: u32,
+    records: &[OrbitMatchRecord],
+) -> Population {
+    rebuild_population_model(world_seed, season, records, true)
+}
+
+/// Reconstruct the current shared model without changing legacy replay fixtures.
+pub fn rebuild_population_developed(
+    world_seed: u64,
+    season: u32,
+    records: &[OrbitMatchRecord],
+) -> Population {
+    let mut world = WorldGenesis::generate(world_seed);
+    let mut cache = crate::promotion::ReplayCache::new_developed(&world, world_seed);
+    for _ in 1..season {
+        cache.advance_one_season_with_orbit(&mut world, records);
+    }
+    let mut pop = cache.into_population();
+    for record in records.iter().filter(|r| r.season == season) {
+        apply_orbit_record(&mut pop, record);
+    }
+    pop
+}
+pub fn rebuild_population_lived(
+    world_seed: u64,
+    season: u32,
+    records: &[OrbitMatchRecord],
+) -> Population {
+    let mut world = WorldGenesis::generate(world_seed);
+    let mut cache = crate::promotion::ReplayCache::new_lived(&world, world_seed);
+    for _ in 1..season {
+        cache.advance_one_season_with_orbit(&mut world, records);
+    }
+    let mut pop = cache.into_population();
+    for record in records.iter().filter(|r| r.season == season) {
+        apply_orbit_record(&mut pop, record);
+    }
+    pop
+}
+
+pub fn rebuild_population_scheduled(
+    world_seed: u64,
+    season: u32,
+    records: &[OrbitMatchRecord],
+    loads: &[goat_core::history::NpcMatchLoad],
+) -> Population {
+    let mut world = WorldGenesis::generate(world_seed);
+    let mut cache = crate::promotion::ReplayCache::new_scheduled(&world, world_seed);
+    for _ in 1..season {
+        for load in loads {
+            cache.record_match_load(*load);
+        }
+        cache.advance_one_season_with_orbit(&mut world, records);
+    }
+    let mut pop = cache.into_population();
+    for load in loads {
+        pop.record_match_load(*load);
+    }
+    for record in records.iter().filter(|r| r.season == season) {
+        apply_orbit_record(&mut pop, record);
+    }
+    pop
+}
+
+pub fn rebuild_population_dated(
+    seed: u64,
+    base_year: u32,
+    season: u32,
+    records: &[OrbitMatchRecord],
+    loads: &[goat_core::history::NpcMatchLoad],
+) -> Population {
+    rebuild_population_dated_model(seed, base_year, season, records, loads, &[], false)
+}
+
+/// Fresh counterpart of the retained deep session, including actual standings.
+pub fn rebuild_population_deep(
+    seed: u64,
+    base_year: u32,
+    season: u32,
+    records: &[OrbitMatchRecord],
+    loads: &[goat_core::history::NpcMatchLoad],
+    scores: &[goat_core::deep::DeepFixtureResult],
+) -> Population {
+    rebuild_population_dated_model(seed, base_year, season, records, loads, scores, true)
+}
+#[allow(clippy::too_many_arguments)]
+fn rebuild_population_dated_model(
+    seed: u64,
+    base_year: u32,
+    season: u32,
+    records: &[OrbitMatchRecord],
+    loads: &[goat_core::history::NpcMatchLoad],
+    scores: &[goat_core::deep::DeepFixtureResult],
+    ranked: bool,
+) -> Population {
+    let mut world = WorldGenesis::generate(seed);
+    let mut cache = if ranked {
+        crate::promotion::ReplayCache::new_ranked(&world, seed, base_year)
+    } else {
+        crate::promotion::ReplayCache::new_dated(&world, seed, base_year)
+    };
+    for _ in 1..season {
+        for load in loads {
+            cache.record_match_load(*load);
+        }
+        cache.advance_one_season_with_deep(&mut world, records, scores);
+    }
+    let mut pop = cache.into_population();
+    for load in loads {
+        pop.record_match_load(*load);
+    }
+    for record in records.iter().filter(|r| r.season == season) {
+        apply_orbit_record(&mut pop, record);
+    }
+    pop
+}
+
+fn rebuild_population_model(
+    world_seed: u64,
+    season: u32,
+    records: &[OrbitMatchRecord],
+    shared: bool,
+) -> Population {
     let world = WorldGenesis::generate(world_seed);
     let league_clubs = world.static_league_clubs();
-    let mut pop = genesis(world_seed, &world);
+    let mut pop = if shared {
+        crate::population::genesis_shared(world_seed, &world)
+    } else {
+        genesis(world_seed, &world)
+    };
     for s in 1..season {
         for rec in records.iter().filter(|r| r.season == s) {
             apply_orbit_record(&mut pop, rec);
@@ -108,6 +244,7 @@ mod tests {
 
     fn rec(season: u32, round: u32, div: u8, credits: Vec<NpcMatchCredit>) -> OrbitMatchRecord {
         OrbitMatchRecord {
+            fixture: None,
             season,
             round,
             div,
@@ -167,6 +304,41 @@ mod tests {
     }
 
     #[test]
+    fn postponed_league_form_replays_after_the_intervening_cup() {
+        let world = WorldGenesis::generate(42);
+        let mut expected = genesis(42, &world);
+        let mut actual = genesis(42, &world);
+        let mut state = goat_core::state::WorldState::new();
+        state.dated_calendar = true;
+        state.career_base_year = 2023;
+        let cal = state.chronology().unwrap();
+        let scheduled = crate::calendar::dated_fixture_day(cal, 1, 0);
+        let league = OrbitMatchRecord {
+            fixture: Some((124, scheduled + 6)),
+            ..rec(1, 0, 0, vec![credit(7, 2, 1)])
+        };
+        let cup = OrbitMatchRecord {
+            fixture: Some((153, scheduled + 3)),
+            ..rec(
+                1,
+                goat_core::competitions::EXTRA_ROUND | ((scheduled + 3) << 8),
+                0,
+                vec![credit(7, 0, -1)],
+            )
+        };
+        let mut wrong = genesis(42, &world);
+        apply_orbit_record(&mut wrong, &league);
+        apply_orbit_record(&mut wrong, &cup);
+        apply_orbit_record(&mut expected, &cup);
+        apply_orbit_record(&mut expected, &league);
+        apply_dated_records(&mut actual, 42, cal, 1, &[league, cup], &[]);
+        assert_ne!(wrong.form[7], expected.form[7]);
+        assert_eq!(actual.form[7], expected.form[7]);
+        assert_eq!(actual.career_apps[7], 2);
+        assert_eq!(actual.career_goals[7], 2);
+    }
+
+    #[test]
     fn form_affects_selection_score() {
         // Two identical-population rebuilds, one with a hot streak for idx 7:
         // the hot player must outrank his cold self in the lineup race.
@@ -218,5 +390,182 @@ mod tests {
         // Player 11 accumulated 90 real apps over 3 orbit seasons.
         assert_eq!(a.career_apps[11], 90);
         assert_eq!(a.career_goals[11], 90);
+    }
+}
+
+#[cfg(test)]
+mod developed_replay_tests {
+    use super::*;
+    #[test]
+    fn developed_rebuild_matches_market_cache_and_keeps_orbit_credits() {
+        let seed = 42;
+        let mut world = WorldGenesis::generate(seed);
+        let mut cache = crate::promotion::ReplayCache::new_developed(&world, seed);
+        cache.advance_one_season(&mut world);
+        let rebuilt = rebuild_population_developed(seed, 2, &[]);
+        assert_eq!(rebuilt.fingerprint(), cache.pop().fingerprint());
+        assert_eq!(
+            rebuilt.career_fingerprint(),
+            cache.pop().career_fingerprint()
+        );
+        assert!(rebuilt.exposure_segment_count() > 0);
+        for idx in (0..rebuilt.len()).step_by(89) {
+            assert_eq!(
+                rebuilt.exposure_history(idx),
+                cache.pop().exposure_history(idx)
+            );
+            assert_eq!(
+                rebuilt.current_ovr(idx, 104),
+                cache.pop().current_ovr(idx, 104)
+            );
+        }
+        let record = OrbitMatchRecord {
+            fixture: None,
+            season: 2,
+            round: 0,
+            div: 0,
+            credits: vec![goat_core::state::NpcMatchCredit {
+                pop_idx: 0,
+                goals: 2,
+                assists: 1,
+                result: 1,
+            }],
+        };
+        let with_orbit = rebuild_population_developed(seed, 2, &[record]);
+        assert_eq!(with_orbit.career_apps[0], rebuilt.career_apps[0] + 1);
+        assert_eq!(with_orbit.career_goals[0], rebuilt.career_goals[0] + 2);
+        assert_eq!(with_orbit.exposure_history(0), rebuilt.exposure_history(0));
+    }
+}
+
+#[cfg(test)]
+mod lived_replay_tests {
+    use super::*;
+    #[test]
+    fn individual_health_reconstructs_with_market_and_orbit_state() {
+        let mut world = WorldGenesis::generate(42);
+        let mut cache = crate::promotion::ReplayCache::new_lived(&world, 42);
+        let records = [OrbitMatchRecord {
+            fixture: None,
+            season: 1,
+            round: 0,
+            div: 0,
+            credits: vec![goat_core::state::NpcMatchCredit {
+                pop_idx: 0,
+                goals: 1,
+                assists: 0,
+                result: 1,
+            }],
+        }];
+        cache.advance_one_season_with_orbit(&mut world, &records);
+        let rebuilt = rebuild_population_lived(42, 2, &records);
+        assert_eq!(rebuilt.fingerprint(), cache.pop().fingerprint());
+        assert_eq!(
+            rebuilt.career_fingerprint(),
+            cache.pop().career_fingerprint()
+        );
+        for idx in (0..rebuilt.len()).step_by(997) {
+            assert_eq!(
+                rebuilt.training_history(idx, 0, 104),
+                cache.pop().training_history(idx, 0, 104)
+            );
+            assert_eq!(
+                rebuilt.injury_history(idx, 104),
+                cache.pop().injury_history(idx, 104)
+            );
+            assert_eq!(
+                rebuilt.current_ovr(idx, 104),
+                cache.pop().current_ovr(idx, 104)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod scheduled_replay_tests {
+    use super::*;
+    #[test]
+    fn dated_minutes_replay_preserves_health_growth_and_career() {
+        let seed = 42;
+        let mut world = WorldGenesis::generate(seed);
+        let mut cache = crate::promotion::ReplayCache::new_scheduled(&world, seed);
+        let loads = [goat_core::history::NpcMatchLoad {
+            competition_id: 1,
+            pop_idx: 0,
+            fixture_id: crate::workload::league_fixture_id(seed, 1, 0, 0),
+            epoch_day: 81,
+            minutes: 30,
+        }];
+        assert!(cache.record_match_load(loads[0]));
+        cache.advance_one_season_with_orbit(&mut world, &[]);
+        let rebuilt = rebuild_population_scheduled(seed, 2, &[], &loads);
+        assert_eq!(rebuilt.fingerprint(), cache.pop().fingerprint());
+        assert_eq!(
+            rebuilt.career_fingerprint(),
+            cache.pop().career_fingerprint()
+        );
+        assert_eq!(rebuilt.observed_match_loads(0), loads);
+        for idx in (0..rebuilt.len()).step_by(997) {
+            assert_eq!(
+                rebuilt.training_history(idx, 0, 104),
+                cache.pop().training_history(idx, 0, 104)
+            );
+            assert_eq!(
+                rebuilt.current_ovr(idx, 104),
+                cache.pop().current_ovr(idx, 104)
+            );
+        }
+    }
+}
+
+/// Multi-competition form follows actual appearance dates, including postponed leagues.
+pub(crate) fn apply_dated_records(
+    pop: &mut Population,
+    seed: u64,
+    calendar: goat_core::chronology::Chronology,
+    season: u32,
+    records: &[OrbitMatchRecord],
+    loads: &[goat_core::history::NpcMatchLoad],
+) {
+    // Only legacy records need a workload lookup. Canonical records carry the date.
+    let mut legacy_dates = None;
+    let mut credits = Vec::new();
+    for record in records.iter().filter(|r| r.season == season) {
+        for credit in &record.credits {
+            let day = if let Some((_, day)) = record.fixture {
+                day
+            } else if record.round & goat_core::competitions::EXTRA_ROUND != 0 {
+                (record.round & !goat_core::competitions::EXTRA_ROUND) >> 8
+            } else {
+                let round = (record.round as usize).min(crate::ROUNDS_PER_SEASON - 1);
+                let w = crate::round_to_week(round);
+                let slot = round - crate::week_to_rounds(w).start;
+                let id = crate::workload::league_fixture_id(seed, season, round, slot);
+                legacy_dates
+                    .get_or_insert_with(|| {
+                        loads
+                            .iter()
+                            .map(|l| ((l.pop_idx, l.fixture_id), l.epoch_day))
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    })
+                    .get(&(credit.pop_idx, id))
+                    .copied()
+                    .unwrap_or_else(|| crate::calendar::dated_fixture_day(calendar, season, round))
+            };
+            credits.push((day, record.round, record.div, credit));
+        }
+    }
+    credits.sort_by_key(|(day, round, div, credit)| (*day, *round, *div, credit.pop_idx));
+    for (_, _, _, credit) in credits {
+        apply_orbit_record(
+            pop,
+            &OrbitMatchRecord {
+                fixture: None,
+                season,
+                round: 0,
+                div: 0,
+                credits: vec![*credit],
+            },
+        );
     }
 }

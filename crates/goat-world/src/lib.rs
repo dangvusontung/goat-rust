@@ -18,8 +18,10 @@ pub mod academy;
 pub mod batch_tick;
 pub mod calendar;
 pub mod continental;
+pub mod deep;
 pub mod domestic_cup;
 pub mod economy;
+pub mod exposure;
 pub mod fixtures;
 pub mod history;
 pub mod layout;
@@ -27,15 +29,19 @@ pub mod manager;
 pub mod names;
 pub mod national_tournament;
 pub mod nations;
+pub mod npc_life;
+pub mod npc_match;
 pub mod orbit;
 pub mod population;
 pub mod promotion;
+pub mod ranking;
 pub mod rival;
 pub mod scout;
 pub mod scouting;
 pub mod season;
 pub mod staff;
 pub mod transfers;
+pub mod workload;
 pub mod world;
 pub mod worldgen;
 
@@ -77,7 +83,7 @@ pub use promotion::{apply_season_end, PromoRelegationEvent, ReplayCache, Transit
 pub use scouting::{
     candidates_by_position, gem_hunt_target, gem_targets_by_position, weakest_position_target,
 };
-pub use season::{sim_team_match, Table, TableEntry};
+pub use season::{sim_team_match, sim_team_match_shared, Table, TableEntry};
 pub use transfers::{
     run_transfer_pass, run_transfer_pass_with_log, TransferLane, TransferLogEntry,
 };
@@ -86,3 +92,18 @@ pub use world::{
     ACADEMY_BOOST_MAX, CLUBS_PER_DIV, NUM_CLUBS, NUM_DIVISIONS, NUM_NATIONS, PROMO_RELEGATION_N,
     TIERS_PER_NATION,
 };
+
+pub mod session;
+
+/// Optional local resume cache codec; canonical seed/journals remain authoritative.
+pub mod checkpoint;
+
+/// Dated multi-competition scheduling and persistent progress.
+pub mod competitions;
+
+/// Dated transfer windows and registration policy.
+pub mod market;
+
+/// Diagnostic-only world profile; never compiled into the default gameplay build.
+#[cfg(feature = "capacity-bench")]
+pub mod capacity;

@@ -546,7 +546,7 @@ fn apply_round(
                 (0, 0)
             }
         } else {
-            goat_world::sim_team_match(
+            goat_world::sim_team_match_shared(
                 world.clubs[f.home].strength,
                 world.clubs[f.away].strength,
                 &mut sim_rng,
@@ -1278,7 +1278,7 @@ pub fn skip_match() -> String {
     ) = if is_suspended {
         // A suspended player's club still plays the fixture, but the PC
         // doesn't personally take part (bible AC-06).
-        let (gf, ga) = goat_world::sim_team_match(own_str, opp.strength, &mut match_rng);
+        let (gf, ga) = goat_world::sim_team_match_shared(own_str, opp.strength, &mut match_rng);
         (
             0,
             0,

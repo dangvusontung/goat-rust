@@ -21,11 +21,22 @@ use crate::roles::NUM_ROLES;
 use crate::tactical_identity::TacticalIdentity;
 use crate::tuning::{ENERGY_START, START_AGE_WEEKS};
 use crate::tuning::{FAM_XP_AWKWARD, FAM_XP_COMPETENT, FAM_XP_UNCONVINCING};
-use crate::week::{advance_week, DevelopmentEvent, Routine};
+use crate::week::{DevelopmentEvent, Routine};
 
 /// The entire world state for a single save.
 #[derive(Debug, Clone)]
 pub struct WorldState {
+    /// Opt-in full dated competitions, retaining legacy SIM13 entry points.
+    pub competition_calendar: Option<crate::competitions::CompetitionCalendar>,
+    pub pc_development_history: crate::history::DevelopmentHistory,
+    pub dated_calendar: bool,
+    pub deep_scopes: Vec<crate::deep::DeepScope>,
+    pub deep_results: Vec<crate::deep::DeepFixtureResult>,
+    pub pc_played_fixture_ids: Vec<u64>,
+    pc_active_fixture_id: Option<u64>,
+    pub npc_match_loads: Vec<crate::history::NpcMatchLoad>,
+    pub npc_cards: Vec<crate::discipline::NpcCardEvent>,
+    pub realistic_npc: bool,
     pub players: PlayerStore,
     /// The player-controlled player's id. `None` before character creation.
     pub pc_player_id: Option<PlayerId>,
@@ -349,6 +360,8 @@ pub struct NpcMatchCredit {
 /// every rebuild — everything NOT touched by a PC match stays purely derived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrbitMatchRecord {
+    /// Canonical fixture ID and actual match day, absent in legacy records.
+    pub fixture: Option<(u64, u32)>,
     pub season: u32,
     pub round: u32,
     /// Division the fixture belonged to (PC may change divisions between seasons).
@@ -357,12 +370,56 @@ pub struct OrbitMatchRecord {
 }
 
 impl WorldState {
+    /// Read-only medical phase; neither heals injuries nor consumes RNG.
+    pub fn pc_medical_status(&self) -> Option<crate::medical::MedicalStatus> {
+        let id = self.pc_player_id?;
+        Some(crate::medical::MedicalStatus::at_week(
+            self.pc_epoch_day / 7,
+            self.players.get_energy(id),
+            self.players.get_injury_weeks(id),
+            self.pc_injury_return_week,
+        ))
+    }
+
+    /// The stable vector index remains its league round; selection follows actual dates.
+    pub fn next_dated_fixture(&self) -> Option<(usize, &goat_calendar::Fixture)> {
+        if !self.dated_calendar {
+            return None;
+        }
+        self.pc_season_fixtures
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !self.pc_played_fixture_ids.contains(&f.id))
+            .min_by_key(|(_, f)| (f.scheduled_day, f.id))
+    }
+    pub fn chronology(&self) -> Option<crate::chronology::Chronology> {
+        self.dated_calendar
+            .then(|| crate::chronology::Chronology::new(self.career_base_year))
+    }
+    pub fn pc_age_years(&self) -> u32 {
+        self.chronology().map_or_else(
+            || {
+                self.pc_player_id
+                    .map_or(16, |id| self.players.get_age_weeks(id) / 52)
+            },
+            |c| c.age_years(16, 0, self.pc_epoch_day),
+        )
+    }
+    pub fn pc_display_view(&self) -> crate::player::PlayerView {
+        let mut view = self.players.snapshot(self.pc_player_id.unwrap());
+        if let Some(c) = self.chronology() {
+            view.age_weeks = c.display_age_weeks(16, 0, self.pc_epoch_day);
+        }
+        view
+    }
+
     pub fn new() -> Self {
         Self {
             players: PlayerStore::new(),
             pc_player_id: None,
             pc_routine: Routine::default(),
             pc_club: String::new(),
+            competition_calendar: None,
             pc_nationality: String::new(),
             pc_position: 0, // PrimaryPosition::ST default
             last_week_events: Vec::new(),
@@ -455,6 +512,15 @@ impl WorldState {
             pc_season_fixtures: Vec::new(),
             orbit_records: Vec::new(),
             pc_injury_return_week: None,
+            pc_development_history: Default::default(),
+            npc_match_loads: Vec::new(),
+            npc_cards: Vec::new(),
+            realistic_npc: false,
+            dated_calendar: false,
+            deep_scopes: Vec::new(),
+            deep_results: Vec::new(),
+            pc_played_fixture_ids: Vec::new(),
+            pc_active_fixture_id: None,
         }
     }
 
@@ -516,11 +582,37 @@ impl Default for WorldState {
 /// Player intents the renderer sends to the core.
 #[derive(Debug, Clone)]
 pub enum Intent {
+    /// Start the dated multi-competition model; no fixtures are resolved by reads.
+    EnableDatedCompetitions,
+    RecordDatedPcMatch {
+        receipt: crate::competitions::DatedMatchReceipt,
+    },
+    /// Atomic canonical progress produced by the headless competition subsystem.
+    SetCompetitionCalendar {
+        calendar: crate::competitions::CompetitionCalendar,
+    },
+
+    BeginDatedFixture {
+        fixture_id: u64,
+    },
+    EnableRealisticNpc,
+    EnableDatedCalendar {
+        base_year: u32,
+    },
+    /// V9: advance every complete global seven-day period, retain partial days.
+    AdvanceToDate {
+        epoch_day: u32,
+        train: bool,
+    },
+
     /// No-op — advance without changing anything. Heartbeat / test sentinel.
     NoOp,
 
     /// Create the PC player. Idempotent: if a PC already exists, ignored.
-    CreatePlayer { seed: u64, choices: CreationChoices },
+    CreatePlayer {
+        seed: u64,
+        choices: CreationChoices,
+    },
 
     /// Apply a signed delta to one attribute, clamped to [1, 99] and potential.
     ApplyAttrDelta {
@@ -531,13 +623,17 @@ pub enum Intent {
 
     // ── Phase 3 intents ───────────────────────────────────────────────────────
     /// Replace the current weekly training routine.
-    SetRoutine { routine: Routine },
+    SetRoutine {
+        routine: Routine,
+    },
 
     /// Advance one week, collecting development events.
     AdvanceWeek,
 
     /// Advance up to `n` weeks, stopping early when a noteworthy event fires.
-    AdvanceWeeks { n: u32 },
+    AdvanceWeeks {
+        n: u32,
+    },
 
     // ── Phase 4 intents ───────────────────────────────────────────────────────
     /// Apply the effects of a completed match to persistent state.
@@ -617,17 +713,30 @@ pub enum Intent {
     /// Hard-set manager relation (clamped 0–100). Sent by the TUI on club arrival
     /// (new game / transfer) with the base derived from the club's manager profile;
     /// core stays headless and never derives manager data itself.
-    SetManagerRelation { trust: i32, favor: i32 },
+    SetManagerRelation {
+        trust: i32,
+        favor: i32,
+    },
     /// Apply signed deltas to manager trust/favor (clamped 0–100).
-    ApplyManagerRelation { trust_delta: i32, favor_delta: i32 },
+    ApplyManagerRelation {
+        trust_delta: i32,
+        favor_delta: i32,
+    },
 
     // ── Phase 9 intents ───────────────────────────────────────────────────────
     /// Seed the peer cohort at career start.
-    InitPeers { peers: Vec<PeerState> },
+    InitPeers {
+        peers: Vec<PeerState>,
+    },
     /// Advance all peers one season via batch-tick.
-    BatchTickPeers { season: u32 },
+    BatchTickPeers {
+        season: u32,
+    },
     /// Declare a rival (crystallised from cohort).
-    DeclareRival { peer_idx: usize, season: u32 },
+    DeclareRival {
+        peer_idx: usize,
+        season: u32,
+    },
 
     // ── Design round 2, Doc B — national-team call-ups ────────────────────────
     /// Record the outcome of one international-break call-up window (rolled by the
@@ -648,7 +757,9 @@ pub enum Intent {
     /// championships_won` — folded into those career totals via
     /// `ApplySeasonEndLegacy`'s `season_world_cups_won`/`season_continental_
     /// championships_won` fields exactly like every other season-live accumulator.
-    ApplyNationalTournamentWin { is_world_cup: bool },
+    ApplyNationalTournamentWin {
+        is_world_cup: bool,
+    },
 
     /// Apply the season's aggregate pundit-commentary Reputation impact (Design
     /// round 6, item 4) — credibility-tier-weighted, computed by the caller
@@ -659,31 +770,48 @@ pub enum Intent {
     /// delta from rankings that only exist after ApplySeasonEndLegacy folds the
     /// season's evidence, so folding this into that intent would invert the
     /// required ordering.
-    ApplyPunditReputationImpact { sporting_rep_delta: i32 },
+    ApplyPunditReputationImpact {
+        sporting_rep_delta: i32,
+    },
 
     // ── Phase 10 intents ──────────────────────────────────────────────────────
     // Lifestyle is no longer a settable intent (bible §8.5/§8.6) — it is derived
     // weekly from `pc_lifestyle_score`, nudged by routine intensity, dev-investment
     // level (in `tick_one_week`) and sponsor tier (in `SignSponsor` below).
     /// Set the development-investment level 0–3 (ceiling-capped growth multiplier).
-    SetDevInvestment { level: u8 },
+    SetDevInvestment {
+        level: u8,
+    },
     /// Move savings into the business/investment portfolio (thousands).
-    InvestInBusiness { amount: i64 },
+    InvestInBusiness {
+        amount: i64,
+    },
     /// End-of-season economy settlement: wage + bonus in, upkeep + dev-cost out, business
     /// return applied, bankruptcy checked. `rng` drives the investment-return variance.
-    SettleSeasonEconomy { season_bonus: i64 },
+    SettleSeasonEconomy {
+        season_bonus: i64,
+    },
     /// Set marketability 0–100 (driven by output/icon at season end).
-    SetMarketability { value: i32 },
+    SetMarketability {
+        value: i32,
+    },
     /// Sign a sponsor at a tier (0=drop, 1=local, 2=national, 3=global). Gated by
     /// marketability; signing above your sporting merit dents Sporting reputation.
-    SignSponsor { tier: u8 },
+    SignSponsor {
+        tier: u8,
+    },
     /// Apply a life event to a relationship thread (0=partner,1=family,2=friend); `delta`
     /// strains (−) or strengthens (+) it. A thread falling below the rupture threshold
     /// triggers a scandal (Character + marketability hit).
-    ApplyLifeEvent { thread: u8, delta: i32 },
+    ApplyLifeEvent {
+        thread: u8,
+        delta: i32,
+    },
     /// Respond to a media flashpoint (after a red card / scandal). `contrite` rebuilds
     /// Character at a Sporting cost; defiant does the reverse — a real trade-off.
-    RespondToMedia { contrite: bool },
+    RespondToMedia {
+        contrite: bool,
+    },
     /// Retire the player. Banks the running season's `pc_season_*` stats into the
     /// `pc_career_*` totals first (a mid-season retirement must not lose them), then
     /// sets `pc_retired`. Triggers the final-verdict flow in the TUI.
@@ -773,12 +901,182 @@ pub enum Intent {
 
     /// Record the individual NPC residue of one deep-simmed PC match (PA2 M3).
     /// Append-only; replayed into the population on rebuild.
-    RecordOrbitMatch { record: OrbitMatchRecord },
+    RecordOrbitMatch {
+        record: OrbitMatchRecord,
+    },
+    SelectDeepScope {
+        scope: crate::deep::DeepScope,
+    },
+    RecordDeepFixture {
+        result: crate::deep::DeepFixtureResult,
+    },
+    RecordNpcCards {
+        cards: Vec<crate::discipline::NpcCardEvent>,
+    },
+    RecordNpcMatchLoads {
+        loads: Vec<crate::history::NpcMatchLoad>,
+    },
 }
 
 /// Advance the simulation by one intent.
 pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -> WorldState {
     match intent {
+        Intent::RecordDatedPcMatch { receipt } => {
+            if state.competition_calendar.as_ref().is_none_or(|cal| {
+                !cal.results
+                    .iter()
+                    .any(|r| r.fixture.id == receipt.result.fixture.id)
+            }) {
+                return state;
+            }
+            if state
+                .competition_calendar
+                .as_ref()
+                .unwrap()
+                .pc_played_fixture_ids
+                .contains(&receipt.result.fixture.id)
+            {
+                return state;
+            }
+            state
+                .competition_calendar
+                .as_mut()
+                .unwrap()
+                .pc_played_fixture_ids
+                .push(receipt.result.fixture.id);
+            let minutes = receipt.pc_minutes.min(90);
+            if minutes > 0 {
+                state.pc_season_goals += receipt.pc_goals;
+                state.pc_season_assists += receipt.pc_assists;
+                state.pc_season_matches += 1;
+                state.pc_season_output += receipt.pc_output;
+                state.pc_season_decisive_moments += receipt.decisive;
+                state.pc_season_clutch_index += receipt.clutch;
+                state.pc_season_standout_matches +=
+                    u32::from(receipt.pc_output >= crate::tuning::STANDOUT_OUTPUT_THRESHOLD);
+                state.pc_form = state.pc_form * Fixed::raw(850)
+                    + Fixed::from_int(receipt.pc_output.clamp(0, 100)) * Fixed::raw(150);
+                if receipt.result.fixture.national() {
+                    state.pc_season_caps += 1;
+                    state.pc_season_international_goals += receipt.pc_goals;
+                }
+            }
+            if receipt.result.fixture.competition == crate::competitions::LEAGUE {
+                state.season_round += 1;
+            }
+            state
+                .competition_calendar
+                .as_mut()
+                .unwrap()
+                .pc_cards
+                .extend(receipt.pc_cards);
+            reduce(
+                state,
+                Intent::ApplyMatchResult {
+                    familiarity_xp: receipt.familiarity_xp,
+                    energy_cost: Fixed::from_int(20) * Fixed::from_int(minutes as i32)
+                        / Fixed::from_int(90),
+                    injury_weeks: None,
+                },
+                rng,
+            )
+        }
+        Intent::EnableDatedCompetitions => {
+            if state.dated_calendar
+                && state.pc_epoch_day == 0
+                && state.season_round == 0
+                && state.pc_season_matches == 0
+                && state.season_number <= 1
+                && state.orbit_records.is_empty()
+                && state.deep_results.is_empty()
+            {
+                state.realistic_npc = true;
+                state
+                    .competition_calendar
+                    .get_or_insert_with(Default::default)
+                    .market_enabled = true;
+                let end = state
+                    .chronology()
+                    .unwrap()
+                    .frame(state.pc_contract_seasons_left.max(1) + 1)
+                    .preparation_start;
+                let cal = state.competition_calendar.as_mut().unwrap();
+                cal.pc_affiliations = vec![(0, state.pc_club_idx)];
+                cal.pc_contract_end = Some(end);
+            }
+            state
+        }
+        Intent::SetCompetitionCalendar { calendar } => {
+            if state.dated_calendar {
+                state.competition_calendar = Some(calendar);
+            }
+            state
+        }
+
+        Intent::SelectDeepScope { mut scope } => {
+            if state.dated_calendar
+                && scope.season == state.season_number
+                && scope.epoch_day <= state.pc_epoch_day
+            {
+                scope.leagues.sort_unstable();
+                scope.leagues.dedup();
+                if scope.leagues.contains(&scope.pc_league)
+                    && state.deep_scopes.last().is_none_or(|old| {
+                        old.season != scope.season
+                            || old.pc_league != scope.pc_league
+                            || old.pc_club != scope.pc_club
+                            || old.leagues != scope.leagues
+                    })
+                {
+                    state.deep_scopes.push(scope);
+                }
+            }
+            state
+        }
+        Intent::RecordDeepFixture { result } => {
+            if state.dated_calendar
+                && result.season == state.season_number
+                && result.epoch_day <= state.pc_epoch_day
+                && result.home != result.away
+                && !state
+                    .deep_results
+                    .iter()
+                    .any(|old| old.key() == result.key())
+            {
+                state.deep_results.push(result);
+            }
+            state
+        }
+        Intent::BeginDatedFixture { fixture_id } => {
+            if state.dated_calendar
+                && state
+                    .pc_season_fixtures
+                    .iter()
+                    .any(|f| f.id == fixture_id && f.scheduled_day == state.pc_epoch_day)
+                && !state.pc_played_fixture_ids.contains(&fixture_id)
+            {
+                state.pc_active_fixture_id = Some(fixture_id);
+            }
+            state
+        }
+        Intent::EnableRealisticNpc => {
+            if state.dated_calendar && state.deep_results.is_empty() && state.npc_cards.is_empty() {
+                state.realistic_npc = true;
+            }
+            state
+        }
+        Intent::EnableDatedCalendar { base_year } => {
+            if state.pc_epoch_day == 0
+                && state.season_number == 0
+                && (1..=9999).contains(&base_year)
+            {
+                state.dated_calendar = true;
+                state.career_base_year = base_year;
+            }
+            state
+        }
+        Intent::AdvanceToDate { epoch_day, train } => advance_to_date(state, epoch_day, train, rng),
+
         Intent::NoOp => state,
 
         Intent::CreatePlayer { seed, choices } => {
@@ -885,6 +1183,7 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
                 }
             }
 
+            let injury_before = state.players.get_injury_weeks(pc_id);
             // Apply energy cost.
             let energy = state.players.get_energy(pc_id);
             let new_energy = (energy - energy_cost).clamp(Fixed::ZERO, Fixed::raw(100_000));
@@ -894,8 +1193,29 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             if let Some(weeks) = injury_weeks {
                 let existing = state.players.get_injury_weeks(pc_id);
                 state.players.set_injury_weeks(pc_id, existing.max(weeks));
+                if weeks > 0 {
+                    state
+                        .pc_development_history
+                        .health
+                        .push(crate::history::HealthEvent {
+                            epoch_day: state.pc_epoch_day,
+                            kind: 1,
+                            remaining_weeks: existing.max(weeks),
+                        });
+                }
             }
 
+            state
+                .pc_development_history
+                .matches
+                .push(crate::history::MatchWorkload {
+                    epoch_day: state.pc_epoch_day,
+                    energy_before: energy,
+                    energy_after: new_energy,
+                    energy_cost,
+                    injury_before,
+                    injury_after: state.players.get_injury_weeks(pc_id),
+                });
             state
         }
 
@@ -973,6 +1293,20 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             new_length,
             new_club_idx: _,
         } => {
+            if state
+                .competition_calendar
+                .as_ref()
+                .is_some_and(|cal| cal.market_enabled)
+            {
+                if new_length == 0 {
+                    return state;
+                }
+                let c = state.chronology().unwrap();
+                state.competition_calendar.as_mut().unwrap().pc_contract_end = Some(
+                    c.frame(c.planning_season(state.pc_epoch_day) + new_length)
+                        .preparation_start,
+                );
+            }
             state.pc_contract_seasons_left = new_length;
             state.pc_wage_annual = new_wage;
             state.pc_power_ladder = 0; // happy again
@@ -1000,6 +1334,40 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             staff_mods,
             fee_bonus,
         } => {
+            if state
+                .competition_calendar
+                .as_ref()
+                .is_some_and(|cal| cal.market_enabled)
+                && state
+                    .chronology()
+                    .is_some_and(|c| !matches!(c.date(state.pc_epoch_day).month, 1 | 7 | 8))
+            {
+                return state;
+            }
+            if state
+                .competition_calendar
+                .as_ref()
+                .is_some_and(|cal| cal.market_enabled)
+            {
+                if new_length == 0 {
+                    return state;
+                }
+                let c = state.chronology().unwrap();
+                let cal = state.competition_calendar.as_mut().unwrap();
+                if cal
+                    .pc_affiliations
+                    .last()
+                    .is_some_and(|&(day, _)| day == state.pc_epoch_day)
+                {
+                    cal.pc_affiliations.last_mut().unwrap().1 = to_club_idx;
+                } else {
+                    cal.pc_affiliations.push((state.pc_epoch_day, to_club_idx));
+                }
+                cal.pc_contract_end = Some(
+                    c.frame(c.planning_season(state.pc_epoch_day) + new_length)
+                        .preparation_start,
+                );
+            }
             state.pc_club_idx = to_club_idx;
             state.pc_div_idx = to_div_idx;
             state.pc_club = new_club_name;
@@ -1292,6 +1660,19 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
         }
 
         Intent::StartSeason { fixtures } => {
+            if state.dated_calendar
+                && state.season_number > 0
+                && state.pc_epoch_day
+                    < state
+                        .chronology()
+                        .unwrap()
+                        .frame(state.season_number)
+                        .next_preparation_start
+            {
+                return state;
+            }
+            state.pc_played_fixture_ids.clear();
+            state.pc_active_fixture_id = None;
             state.pc_season_fixtures = fixtures;
             state.season_number += 1;
             state.pc_season_banked = false;
@@ -1316,7 +1697,15 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             // In-season play ticks ~41 weeks (one per round + skipped breaks);
             // the remainder elapses here as rest weeks, so at the start of
             // season N the invariant holds: age == START_AGE + (N−1)·52.
-            if let Some(pc_id) = state.pc_player_id {
+            if state.dated_calendar {
+                let target = state
+                    .chronology()
+                    .unwrap()
+                    .frame(state.season_number)
+                    .preparation_start;
+                state = advance_to_date(state, target, false, rng);
+                state.pc_week_training_done = false;
+            } else if let Some(pc_id) = state.pc_player_id {
                 let target = START_AGE_WEEKS + (state.season_number - 1) * 52;
                 // These backfilled weeks are the tail of the season that JUST ended
                 // (calendar-year summer, roughly day ~266-364), not the new one
@@ -1359,6 +1748,15 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             rest_weeks,
             week_ends,
         } => {
+            if state.dated_calendar {
+                let Some(id) = state.pc_active_fixture_id.take() else {
+                    return state;
+                };
+                if state.pc_played_fixture_ids.contains(&id) {
+                    return state;
+                }
+                state.pc_played_fixture_ids.push(id);
+            }
             // ── Suspension serves one match per round resolved (bible AC-06: a
             // ban counts down by matches actually played, not by elapsed days) —
             // scoped to THIS competition only (Design round 4, Slice 5 §5.1) ──
@@ -1370,7 +1768,9 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             // the next round elapse as rest. Between two fixtures of the SAME
             // week no time passes — the flag stays set so the week can neither
             // tick again nor open a second training session.
-            if state.pc_player_id.is_some() {
+            if state.dated_calendar {
+                state.pc_week_training_done = false;
+            } else if state.pc_player_id.is_some() {
                 if !state.pc_week_training_done {
                     state = tick_one_rest_week(state);
                 }
@@ -1468,8 +1868,74 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state
         }
 
+        Intent::RecordNpcCards { cards } => {
+            let mut seen = state
+                .npc_cards
+                .iter()
+                .map(|c| (c.pop_idx, c.fixture_id, c.minute, c.kind))
+                .collect::<std::collections::BTreeSet<_>>();
+            for card in cards {
+                if card.season > 0
+                    && card.competition_id > 0
+                    && card.kind <= 2
+                    && (1..=90).contains(&card.minute)
+                    && seen.insert((card.pop_idx, card.fixture_id, card.minute, card.kind))
+                {
+                    state.npc_cards.push(card);
+                }
+            }
+            state
+                .npc_cards
+                .sort_by_key(|c| (c.epoch_day, c.fixture_id, c.minute, c.pop_idx, c.kind));
+            state
+        }
+
+        Intent::RecordNpcMatchLoads { loads } => {
+            let mut seen = state
+                .npc_match_loads
+                .iter()
+                .map(|l| (l.pop_idx, l.fixture_id))
+                .collect::<std::collections::BTreeSet<_>>();
+            for load in loads {
+                if load.minutes <= 120
+                    && load.competition_id > 0
+                    && seen.insert((load.pop_idx, load.fixture_id))
+                {
+                    state.npc_match_loads.push(load);
+                }
+            }
+            state
+                .npc_match_loads
+                .sort_by_key(|l| (l.epoch_day, l.pop_idx, l.fixture_id));
+            state
+        }
         Intent::RecordOrbitMatch { record } => {
-            state.orbit_records.push(record);
+            if state.dated_calendar {
+                if let Some(old) =
+                    state
+                        .orbit_records
+                        .iter_mut()
+                        .find(|r| match (r.fixture, record.fixture) {
+                            (Some((a, _)), Some((b, _))) => a == b,
+                            (None, None) => {
+                                r.season == record.season
+                                    && r.round == record.round
+                                    && r.div == record.div
+                            }
+                            _ => false,
+                        })
+                {
+                    for credit in record.credits {
+                        if !old.credits.iter().any(|c| c.pop_idx == credit.pop_idx) {
+                            old.credits.push(credit);
+                        }
+                    }
+                } else {
+                    state.orbit_records.push(record);
+                }
+            } else {
+                state.orbit_records.push(record);
+            }
             state
         }
     }
@@ -1519,6 +1985,50 @@ fn decisive_effective_importance_x10(state: &WorldState, importance: FixtureImpo
     }
 }
 
+fn advance_clock(state: &mut WorldState, target: u32) {
+    let (day, flashpoints, fixtures) = crate::calendar_loop::advance_dated_calendar(
+        state.pc_epoch_day,
+        target,
+        state.career_base_year,
+        state.world_seed,
+        &state.pc_season_fixtures,
+    );
+    state.pc_epoch_day = day;
+    state.last_week_flashpoints = flashpoints;
+    for fixture in &mut state.pc_season_fixtures {
+        if let Some(updated) = fixtures.iter().find(|f| f.id == fixture.id) {
+            *fixture = updated.clone();
+        }
+    }
+}
+fn advance_to_date(
+    mut state: WorldState,
+    target: u32,
+    train: bool,
+    rng: &mut impl RngSource,
+) -> WorldState {
+    if !state.dated_calendar || target < state.pc_epoch_day {
+        return state;
+    }
+    let Some(id) = state.pc_player_id else {
+        return state;
+    };
+    let mut flashes = Vec::new();
+    while (state.players.get_age_weeks(id) - START_AGE_WEEKS + 1) * 7 <= target {
+        state = if train {
+            tick_one_week(state, rng)
+        } else {
+            tick_one_rest_week(state)
+        };
+        flashes.append(&mut state.last_week_flashpoints);
+    }
+    advance_clock(&mut state, target);
+    flashes.append(&mut state.last_week_flashpoints);
+    state.last_week_flashpoints = flashes;
+    state.pc_week_training_done = true;
+    state
+}
+
 /// One REST week: time passes without a training session (untrained match
 /// weeks, break weeks, off-season). Age/injury/energy/decay run via
 /// `week::advance_rest_week`; the live calendar engine still ticks 7 days so
@@ -1532,20 +2042,76 @@ fn tick_one_rest_week(mut state: WorldState) -> WorldState {
         None => return state,
     };
     let cap = START_AGE_WEEKS + state.season_number * 52;
-    if state.players.get_age_weeks(pc_id) >= cap {
+    if !state.dated_calendar && state.players.get_age_weeks(pc_id) >= cap {
         return state;
     }
 
-    crate::week::advance_rest_week(&mut state.players, pc_id, state.pc_lifestyle);
+    let period_day = if state.dated_calendar {
+        (state.players.get_age_weeks(pc_id) - START_AGE_WEEKS) * 7
+    } else {
+        state.pc_epoch_day
+    };
+    let energy_before = state.players.get_energy(pc_id);
+    let injury_before = state.players.get_injury_weeks(pc_id);
+    let age_weeks = state.players.get_age_weeks(pc_id);
+    let before: Fixed = (0..NUM_ATTRS)
+        .map(|a| state.players.get_current(pc_id, a))
+        .fold(Fixed::ZERO, |a, b| a + b);
+    if state.dated_calendar {
+        let age = state.pc_age_years();
+        crate::week::advance_rest_week_at_age(&mut state.players, pc_id, state.pc_lifestyle, age);
+    } else {
+        crate::week::advance_rest_week(&mut state.players, pc_id, state.pc_lifestyle);
+    }
+    let injury_after = state.players.get_injury_weeks(pc_id);
+    if injury_before > 0 && injury_after == 0 {
+        state.pc_injury_return_week = Some(if state.dated_calendar {
+            (period_day + 7) / 7
+        } else {
+            (state.pc_epoch_day + 7) / 7
+        });
+        state
+            .pc_development_history
+            .health
+            .push(crate::history::HealthEvent {
+                epoch_day: period_day + 7,
+                kind: 2,
+                remaining_weeks: 0,
+            });
+    }
+    state
+        .pc_development_history
+        .weeks
+        .push(crate::history::TrainingWeek {
+            epoch_day: period_day,
+            age_weeks,
+            focus_mask: 0,
+            requested_intensity: state.pc_routine.intensity as u8,
+            effective_intensity: 3,
+            facilities: state.pc_facilities_mult,
+            energy_before,
+            energy_after: state.players.get_energy(pc_id),
+            injury_before,
+            injury_after,
+            total_attribute_delta: (0..NUM_ATTRS)
+                .map(|a| state.players.get_current(pc_id, a))
+                .fold(Fixed::ZERO, |a, b| a + b)
+                - before,
+        });
 
-    let (new_epoch, flashpoints) = advance_calendar_week(
-        state.pc_epoch_day,
-        state.world_seed,
-        state.season_number,
-        &state.pc_season_fixtures,
-    );
-    state.pc_epoch_day = new_epoch;
-    state.last_week_flashpoints = flashpoints;
+    if state.dated_calendar {
+        let next = (state.players.get_age_weeks(pc_id) - START_AGE_WEEKS) * 7;
+        advance_clock(&mut state, next);
+    } else {
+        let (new_epoch, flashpoints) = advance_calendar_week(
+            state.pc_epoch_day,
+            state.world_seed,
+            state.season_number,
+            &state.pc_season_fixtures,
+        );
+        state.pc_epoch_day = new_epoch;
+        state.last_week_flashpoints = flashpoints;
+    }
     state
 }
 
@@ -1564,8 +2130,14 @@ fn tick_one_week(mut state: WorldState, rng: &mut impl RngSource) -> WorldState 
     state.pc_lifestyle = lifestyle_tier_from_score(state.pc_lifestyle_score);
 
     // Snapshot current attrs to compute growth delta for TUI display.
+    let period_day = if state.dated_calendar {
+        (state.players.get_age_weeks(pc_id) - START_AGE_WEEKS) * 7
+    } else {
+        state.pc_epoch_day
+    };
     let before: [Fixed; NUM_ATTRS] = core::array::from_fn(|a| state.players.get_current(pc_id, a));
     let injury_before = state.players.get_injury_weeks(pc_id);
+    let energy_before = state.players.get_energy(pc_id);
 
     // Lifestyle modifier: Professional +10% growth; Flashy −10%.
     let lifestyle_mult = match state.pc_lifestyle {
@@ -1581,7 +2153,8 @@ fn tick_one_week(mut state: WorldState, rng: &mut impl RngSource) -> WorldState 
         * dev_mult
         * goat_fixed::Fixed::raw(state.pc_staff_mods.growth_pct);
 
-    let events = advance_week(
+    let age = state.pc_age_years();
+    let events = crate::week::advance_week_at_age(
         &mut state.players,
         pc_id,
         &state.pc_routine,
@@ -1589,18 +2162,39 @@ fn tick_one_week(mut state: WorldState, rng: &mut impl RngSource) -> WorldState 
         state.pc_lifestyle,
         state.pc_staff_mods.injury_duration_pct,
         rng,
+        age,
     );
 
     // PA2 M4: mark the week an injury ran out — the manager may ease him back
     // with a late cameo instead of a full start.
     if injury_before > 0 && state.players.get_injury_weeks(pc_id) == 0 {
-        state.pc_injury_return_week = Some(state.pc_epoch_day / 7);
+        state.pc_injury_return_week = Some(if state.dated_calendar {
+            (period_day + 7) / 7
+        } else {
+            state.pc_epoch_day / 7
+        });
     }
 
     // Record per-attribute delta.
     state.last_week_growth =
         core::array::from_fn(|a| state.players.get_current(pc_id, a) - before[a]);
 
+    for event in &events {
+        if let DevelopmentEvent::Injury { weeks } = event {
+            state
+                .pc_development_history
+                .health
+                .push(crate::history::HealthEvent {
+                    epoch_day: if state.dated_calendar {
+                        period_day + 7
+                    } else {
+                        period_day
+                    },
+                    kind: 0,
+                    remaining_weeks: *weeks,
+                });
+        }
+    }
     state.last_week_events = events;
 
     // Sponsor obligations drain energy (the same resource training needs). Tier 0 costs
@@ -1614,18 +2208,65 @@ fn tick_one_week(mut state: WorldState, rng: &mut impl RngSource) -> WorldState 
         );
     }
 
+    let injury_after = state.players.get_injury_weeks(pc_id);
+    if injury_before > 0 && injury_after == 0 {
+        state
+            .pc_development_history
+            .health
+            .push(crate::history::HealthEvent {
+                epoch_day: period_day + 7,
+                kind: 2,
+                remaining_weeks: 0,
+            });
+    }
+    state
+        .pc_development_history
+        .weeks
+        .push(crate::history::TrainingWeek {
+            epoch_day: period_day,
+            age_weeks: state.players.get_age_weeks(pc_id) - 1,
+            focus_mask: state
+                .pc_routine
+                .focus_attrs
+                .iter()
+                .fold(0, |mask, a| mask | (1 << *a as u32)),
+            requested_intensity: state.pc_routine.intensity as u8,
+            effective_intensity: if injury_before > 0 || injury_after > 0 {
+                3
+            } else if energy_before < crate::tuning::ENERGY_AUTO_DOWNGRADE {
+                0
+            } else {
+                state.pc_routine.intensity as u8
+            },
+            facilities: effective_mult,
+            energy_before,
+            energy_after: state.players.get_energy(pc_id),
+            injury_before,
+            injury_after,
+            total_attribute_delta: state
+                .last_week_growth
+                .iter()
+                .copied()
+                .fold(Fixed::ZERO, |a, b| a + b),
+        });
+
     // ── Live calendar tick (golden-safe) ─────────────────────────────────────
     // Advance the CalendarEngine 7 days on its OWN RNG stream (seeded from
     // world_seed) — independent of the growth RNG above, so attribute goldens are
     // untouched. Surfaces window-opening flashpoints for the renderer.
-    let (new_epoch, flashpoints) = advance_calendar_week(
-        state.pc_epoch_day,
-        state.world_seed,
-        state.season_number,
-        &state.pc_season_fixtures,
-    );
-    state.pc_epoch_day = new_epoch;
-    state.last_week_flashpoints = flashpoints;
+    if state.dated_calendar {
+        let next = (state.players.get_age_weeks(pc_id) - START_AGE_WEEKS) * 7;
+        advance_clock(&mut state, next);
+    } else {
+        let (new_epoch, flashpoints) = advance_calendar_week(
+            state.pc_epoch_day,
+            state.world_seed,
+            state.season_number,
+            &state.pc_season_fixtures,
+        );
+        state.pc_epoch_day = new_epoch;
+        state.last_week_flashpoints = flashpoints;
+    }
 
     state
 }
@@ -1672,7 +2313,7 @@ pub fn lifestyle_tier_from_score(score: Fixed) -> u8 {
 pub fn should_retire(state: &WorldState) -> bool {
     use crate::tuning::{RETIRE_AGE_HARD, RETIRE_AGE_SOFT};
     let age_years = match state.pc_player_id {
-        Some(id) => state.players.get_age_weeks(id) / 52,
+        Some(_) => state.pc_age_years(),
         None => return false,
     };
     age_years >= RETIRE_AGE_HARD
@@ -1706,6 +2347,144 @@ mod tests {
         state.pc_player_id = Some(id);
         state.pc_club = "Riverside Town".to_string();
         id
+    }
+
+    #[test]
+    fn dated_orbit_credits_deduplicate_by_fixture_after_transfer() {
+        let mut state = WorldState::new();
+        state.dated_calendar = true;
+        let first = OrbitMatchRecord {
+            fixture: Some((124, 100)),
+            season: 1,
+            round: 4,
+            div: 0,
+            credits: vec![NpcMatchCredit {
+                pop_idx: 7,
+                goals: 1,
+                assists: 0,
+                result: 1,
+            }],
+        };
+        let second = OrbitMatchRecord {
+            fixture: Some((152, 105)),
+            ..first.clone()
+        };
+        for record in [first.clone(), second.clone(), second.clone()] {
+            state = reduce(state, Intent::RecordOrbitMatch { record }, &mut make_rng());
+        }
+        assert_eq!(state.orbit_records, [first, second]);
+    }
+
+    #[test]
+    fn dated_rest_recovery_records_elapsed_endpoint_during_clock_catchup() {
+        let mut state = WorldState::new();
+        let id = push_uniform_player(&mut state, 50, 99);
+        state.dated_calendar = true;
+        state.career_base_year = 2023;
+        state.season_number = 2;
+        state.players.set_age_weeks(id, START_AGE_WEEKS + 50);
+        state.players.set_injury_weeks(id, 1);
+        state.pc_epoch_day = 400;
+        let after = tick_one_rest_week(state);
+        assert_eq!(after.pc_injury_return_week, Some(51));
+        assert_eq!(
+            after
+                .pc_development_history
+                .health
+                .last()
+                .unwrap()
+                .epoch_day,
+            357
+        );
+        assert_eq!(after.players.get_injury_weeks(id), 0);
+        assert_eq!(
+            after
+                .pc_development_history
+                .weeks
+                .last()
+                .unwrap()
+                .injury_before,
+            1
+        );
+    }
+
+    #[test]
+    fn history_records_training_match_injury_and_rest_recovery_without_rng_changes() {
+        let mut s = WorldState::new();
+        push_uniform_player(&mut s, 50, 99);
+        s.season_number = 1;
+        s.pc_routine = Routine {
+            focus_attrs: vec![AttrId::Finishing],
+            intensity: Intensity::High,
+        };
+        let mut reference = s.players.clone();
+        let mut rng = GoatRng::new(41);
+        let mut reference_rng = rng.clone();
+        crate::week::advance_week(
+            &mut reference,
+            0,
+            &s.pc_routine,
+            Fixed::ONE,
+            1,
+            1000,
+            &mut reference_rng,
+        );
+        s = tick_one_week(s, &mut rng);
+        assert_eq!(s.players.snapshot(0).current, reference.snapshot(0).current);
+        assert_eq!(rng.next_u64(), reference_rng.next_u64());
+        let w = &s.pc_development_history.weeks[0];
+        assert_eq!(w.focus_mask, 1 << AttrId::Finishing as u32);
+        assert_eq!(w.requested_intensity, 2);
+        assert_eq!(w.energy_after, s.players.get_energy(0));
+        let day = s.pc_epoch_day;
+        s = reduce(
+            s,
+            Intent::ApplyMatchResult {
+                familiarity_xp: [Fixed::ZERO; NUM_ROLES],
+                energy_cost: Fixed::from_int(20),
+                injury_weeks: Some(2),
+            },
+            &mut rng,
+        );
+        assert_eq!(s.pc_development_history.matches.len(), 1);
+        assert_eq!(
+            s.pc_development_history.health.last().unwrap().epoch_day,
+            day
+        );
+        assert_eq!(s.pc_development_history.health.last().unwrap().kind, 1);
+        s = tick_one_rest_week(s);
+        s = tick_one_rest_week(s);
+        assert_eq!(s.pc_development_history.weeks.len(), 3);
+        assert_eq!(s.pc_development_history.health.last().unwrap().kind, 2);
+        assert_eq!(
+            s.pc_development_history.health.last().unwrap().epoch_day,
+            day + 14
+        );
+        assert_eq!(s.players.get_injury_weeks(0), 0);
+        assert!(s
+            .pc_development_history
+            .weeks
+            .iter()
+            .all(|w| w.age_weeks >= 16 * 52));
+    }
+
+    #[test]
+    fn history_records_training_onset_and_calendar_guard_avoids_duplicates() {
+        struct ZeroRng;
+        impl RngSource for ZeroRng {
+            fn next_u64(&mut self) -> u64 {
+                0
+            }
+        }
+        let mut s = WorldState::new();
+        push_uniform_player(&mut s, 50, 99);
+        s.season_number = 1;
+        s = reduce(s, Intent::AdvanceWeek, &mut ZeroRng);
+        assert_eq!(s.pc_development_history.weeks.len(), 1);
+        assert_eq!(s.pc_development_history.health[0].kind, 0);
+        assert_eq!(s.pc_development_history.weeks[0].effective_intensity, 3);
+        s = reduce(s, Intent::AdvanceWeek, &mut ZeroRng);
+        assert_eq!(s.pc_development_history.weeks.len(), 1);
     }
 
     #[test]

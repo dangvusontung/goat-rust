@@ -13,8 +13,15 @@
 
 pub mod attrs;
 pub mod calendar_loop;
+pub mod deep;
 pub mod derive;
+pub mod development;
+pub mod discipline;
 pub mod generation;
+pub mod history;
+pub mod journal;
+pub mod match_model;
+pub mod medical;
 pub mod player;
 pub mod positions;
 pub mod promise;
@@ -26,3 +33,10 @@ pub mod tactical_identity;
 pub mod team;
 pub mod tuning;
 pub mod week;
+
+pub use goat_calendar::chronology;
+
+pub mod competitions;
+
+/// Legal named NPC roster and match progression shared across adapters.
+pub mod npc_match;

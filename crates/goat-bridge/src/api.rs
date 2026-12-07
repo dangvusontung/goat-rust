@@ -1308,7 +1308,8 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
             let own_str = world.clubs[pc_club_id].strength;
 
             if is_suspended {
-                let (gf, ga) = goat_world::sim_team_match(own_str, opp.strength, &mut match_rng);
+                let (gf, ga) =
+                    goat_world::sim_team_match_shared(own_str, opp.strength, &mut match_rng);
                 (
                     0,
                     0,
@@ -1485,7 +1486,7 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
                 (0, 0)
             }
         } else {
-            goat_world::sim_team_match(
+            goat_world::sim_team_match_shared(
                 world.clubs[f.home].strength,
                 world.clubs[f.away].strength,
                 &mut sim_rng,
@@ -2396,7 +2397,7 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
                         (0, 0)
                     }
                 } else {
-                    goat_world::sim_team_match(
+                    goat_world::sim_team_match_shared(
                         world.clubs[f.home].strength,
                         world.clubs[f.away].strength,
                         &mut sim_rng,

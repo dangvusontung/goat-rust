@@ -214,6 +214,7 @@ impl BeatLibrary {
         Self {
             temperament: Some(temperament),
             raw: RawBeatLibrary {
+                opportunity_text: Default::default(),
                 situations: vec![],
                 actions: vec![],
                 outcomes: vec![],
@@ -602,9 +603,51 @@ pub struct MomentSummary {
     pub failure_event: Option<ScoreEvent>,
 }
 
+/// Controls diagnostic ablations without changing the team opportunity budget.
+#[derive(Clone, Copy, Debug)]
+pub struct UnifiedOptions {
+    pub context: goat_core::match_model::MatchContext,
+    pub zone_pull: bool,
+    pub chains: bool,
+    pub first_choice: bool,
+}
+impl Default for UnifiedOptions {
+    fn default() -> Self {
+        Self {
+            context: goat_core::match_model::MatchContext {
+                venue: goat_core::match_model::Venue::Neutral,
+                ..Default::default()
+            },
+            zone_pull: true,
+            chains: true,
+            first_choice: false,
+        }
+    }
+}
+
+/// A closed opportunity, including no-chance intervals and missed attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedOpportunity {
+    pub minute: u32,
+    pub opportunity: goat_core::match_model::TeamOpportunity,
+    /// Resolver of the interval; scorer/assist identities remain in goal_credits.
+    pub actor: GoalActor,
+    /// Some for a finishing/defensive contest; None for NPC flow or a turnover.
+    pub execution_success: Option<bool>,
+    pub goal: bool,
+}
+
 /// Final result of a completed match.
 #[derive(Debug, Clone)]
 pub struct MatchResult {
+    pub npc_cards: Vec<goat_core::discipline::NpcCardEvent>,
+    pub pc_cards: Vec<goat_core::discipline::NpcCardEvent>,
+    pub npc_substitutions: [Vec<goat_core::npc_match::Substitution>; 2],
+    pub keeper_ids: [Option<u32>; 2],
+    pub team_observations: goat_core::match_model::MatchObservations,
+    pub opportunities: Vec<ResolvedOpportunity>,
+    /// Automatic NPC opportunities only; authored PC contests are separate.
+    pub npc_observations: goat_core::match_model::MatchObservations,
     pub player_output: i32,
     pub goals_for: u32,
     pub goals_against: u32,
@@ -616,12 +659,13 @@ pub struct MatchResult {
     /// these against real population players.
     pub goal_credits: Vec<GoalCredit>,
     /// Minutes the PC was actually on the pitch (PA2 M4). 90 for every
-    /// `sub_context: None` match; 0 = never came on (M1.5 bench semantics).
+    /// `sub_context: None` match without a dismissal; 0 = never came on.
     pub minutes_played: u32,
     /// Population ids of opposition players subbed ON during the match (M4
     /// follow-up) — the live game owes them appearances/goal credits too.
     /// Empty for stub sheets (ids are None) and every harness/golden match.
     pub opp_subs_on: Vec<u32>,
+    pub npc_minutes: Vec<goat_core::history::NpcMinutes>,
     /// PC contests won/lost against the opposition danger man (per-match
     /// only). Both zero when the opposition had no danger man or the PC never
     /// drew him. `danger_man_name` names the man last faced, for the recap.
@@ -689,11 +733,20 @@ pub fn is_clutch(m: &MomentSummary) -> bool {
 /// Live match state, advanced tick by tick through the flow.
 #[derive(Debug, Clone)]
 pub struct ActiveMatchState {
+    realistic: Option<DatedMatch>,
     pub setup: MatchSetup,
     beat_idx: usize,
     live: Option<live::Pitch>,
     /// Experimental minute engine only: history plus the pending decision.
     beats: Vec<GeneratedBeat>,
+    shared_model: bool,
+    unified: Option<UnifiedOptions>,
+    pending_opportunity: Option<goat_core::match_model::TeamOpportunity>,
+    opportunities: Vec<ResolvedOpportunity>,
+    team_observations: goat_core::match_model::MatchObservations,
+    shared_context: goat_core::match_model::MatchContext,
+    tick_minutes: u32,
+    npc_observations: goat_core::match_model::MatchObservations,
     pub minute: u32,
     pub possession: Possession,
     pub zone: PitchZone,
@@ -737,6 +790,8 @@ pub struct ActiveMatchState {
     /// Population ids of opposition players subbed on (for the live game's
     /// appearance/goal-credit bookkeeping).
     opp_subs_on: Vec<u32>,
+    /// id, stint start (None when substituted off), accumulated minutes.
+    npc_stints: std::collections::BTreeMap<u32, (Option<u32>, u32)>,
     pub familiarity_xp: [Fixed; NUM_ROLES],
     pub is_complete: bool,
     pub final_result: Option<MatchResult>,
@@ -778,6 +833,50 @@ pub fn start_match(
     setup: MatchSetup,
     rng: &mut impl RngSource,
 ) -> ActiveMatchState {
+    start_match_model(lib, setup, rng, false)
+}
+
+/// Start the shared chance/conversion version; legacy goldens remain on start_match.
+pub fn start_match_shared(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    rng: &mut impl RngSource,
+) -> ActiveMatchState {
+    start_match_model(lib, setup, rng, true)
+}
+
+fn start_match_model(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    rng: &mut impl RngSource,
+    shared_model: bool,
+) -> ActiveMatchState {
+    initialize_match(
+        lib,
+        setup,
+        rng,
+        shared_model,
+        true,
+        goat_core::match_model::MatchContext {
+            venue: goat_core::match_model::Venue::Neutral,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initialize_match(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    rng: &mut impl RngSource,
+    shared_model: bool,
+    allow_pc: bool,
+    shared_context: goat_core::match_model::MatchContext,
+    unified: Option<UnifiedOptions>,
+    realistic: Option<DatedMatch>,
+) -> ActiveMatchState {
     let headspace = Headspace::from_form(setup.form);
     let live = lib.temperament.map(live::Pitch::new);
     debug_assert!(
@@ -785,34 +884,73 @@ pub fn start_match(
         "the minute engine does not support substitutions"
     );
     // Kickoff possession: the midfield battle decides.
-    let share = possession_share(setup.own_profile.midfield, setup.opp_profile.midfield, 0, 0);
+    let share = if shared_model {
+        shared_possession_share(
+            &manpower_profile(&setup.own_profile, shared_context.own_players),
+            &manpower_profile(&setup.opp_profile, shared_context.opp_players),
+            0,
+        )
+    } else {
+        possession_share(setup.own_profile.midfield, setup.opp_profile.midfield, 0, 0)
+    };
     let possession = if live.is_some() || rng.next_range_u64(1, 100) <= share {
         Possession::Own
     } else {
         Possession::Opp
     };
+    let npc_stints = setup
+        .own_squad
+        .players
+        .iter()
+        .chain(setup.opp_squad.players.iter())
+        .filter(|p| !p.is_pc)
+        .filter_map(|p| p.id)
+        .map(|id| (id, (Some(0), 0)))
+        .chain(
+            setup
+                .own_squad
+                .bench
+                .iter()
+                .chain(setup.opp_squad.bench.iter())
+                .filter(|p| !p.is_pc)
+                .filter_map(|p| p.id)
+                .map(|id| (id, (None, 0))),
+        )
+        .collect();
     let mut ms = ActiveMatchState {
         live,
         beats: Vec::new(),
         beat_idx: 0,
+        realistic,
+        shared_model,
+        unified,
+        pending_opportunity: None,
+        opportunities: Vec::new(),
+        team_observations: goat_core::match_model::MatchObservations::default(),
+        shared_context,
+        tick_minutes: 0,
+        npc_observations: goat_core::match_model::MatchObservations::default(),
         headspace,
-        pc_on_pitch: setup
-            .sub_context
-            .as_ref()
-            .map(|c| !c.pc_starts_on_bench)
-            .unwrap_or(true),
-        pc_started_match: setup
-            .sub_context
-            .as_ref()
-            .map(|c| !c.pc_starts_on_bench)
-            .unwrap_or(true),
-        sub_exhausted: false,
+        pc_on_pitch: allow_pc
+            && setup
+                .sub_context
+                .as_ref()
+                .map(|c| !c.pc_starts_on_bench)
+                .unwrap_or(true),
+        pc_started_match: allow_pc
+            && setup
+                .sub_context
+                .as_ref()
+                .map(|c| !c.pc_starts_on_bench)
+                .unwrap_or(true),
+        sub_exhausted: !allow_pc,
         minutes_played: 0,
-        last_on_minute: if setup
-            .sub_context
-            .as_ref()
-            .map(|c| !c.pc_starts_on_bench)
-            .unwrap_or(true)
+        last_on_minute: if allow_pc
+            && setup
+                .sub_context
+                .as_ref()
+                .map(|c| !c.pc_starts_on_bench)
+                .unwrap_or(true)
         {
             Some(0)
         } else {
@@ -825,6 +963,7 @@ pub fn start_match(
             .map(|c| GoatRng::new(c.seed ^ OPP_SUB_STREAM_SALT)),
         opp_subs_done: 0,
         opp_subs_on: Vec::new(),
+        npc_stints,
         setup,
         minute: 0,
         possession,
@@ -876,7 +1015,7 @@ pub fn advance_beat(
     let choice_idx = choice_idx.min(beat.choices.len().saturating_sub(1));
     resolve_choice(&mut ms, &beat, choice_idx, lib, rng, 0);
     if ms.is_complete {
-        return ms; // red card during resolution
+        return ms; // explicit legacy red-card stopping behavior
     }
 
     // Red mist: extreme frustration can produce a card without any tactical choice.
@@ -903,6 +1042,13 @@ pub fn advance_beat(
     ms.headspace
         .tick(ms.setup.player_attrs[AttrId::Composure as usize]);
 
+    if ms.unified.is_some() {
+        finish_pending_opportunity(&mut ms, lib, rng);
+        if ms.minute >= FULL_TIME {
+            finalize(&mut ms);
+            return ms;
+        }
+    }
     run_until_decision(&mut ms, lib, rng);
     ms
 }
@@ -913,7 +1059,153 @@ pub fn auto_play_match(
     setup: MatchSetup,
     rng: &mut impl RngSource,
 ) -> MatchResult {
-    let mut ms = start_match(lib, setup, rng);
+    auto_play_model(lib, setup, rng, false)
+}
+
+/// Automatic play of the shared model, also used by noninteractive adapters.
+pub fn auto_play_match_shared(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    rng: &mut impl RngSource,
+) -> MatchResult {
+    auto_play_model(lib, setup, rng, true)
+}
+
+/// Diagnostic observer: run the detailed flow with eleven NPCs and no protagonist
+/// decisions or substitutions. This isolates resolution effects from PC abilities.
+pub fn observe_npc_match(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    rng: &mut impl RngSource,
+) -> MatchResult {
+    observe_npc_match_with_context(
+        lib,
+        setup,
+        goat_core::match_model::MatchContext {
+            venue: goat_core::match_model::Venue::Neutral,
+            ..Default::default()
+        },
+        rng,
+    )
+}
+
+/// Observer with explicit venue and initial manpower; active default play remains
+/// neutral with eleven players until adapters supply venue/availability inputs.
+pub fn observe_npc_match_with_context(
+    lib: &BeatLibrary,
+    mut setup: MatchSetup,
+    context: goat_core::match_model::MatchContext,
+    rng: &mut impl RngSource,
+) -> MatchResult {
+    setup.sub_context = None;
+    for player in &mut setup.own_squad.players {
+        player.is_pc = false;
+    }
+    setup
+        .own_squad
+        .players
+        .truncate(context.own_players.min(11) as usize);
+    setup
+        .opp_squad
+        .players
+        .truncate(context.opp_players.min(11) as usize);
+    let ms = initialize_match(lib, setup, rng, true, false, context, None, None);
+    ms.final_result
+        .expect("NPC observer always runs to full time")
+}
+
+/// Version-5 interactive flow: protagonist decisions share the team's opportunities.
+pub fn start_match_unified(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    rng: &mut impl RngSource,
+) -> ActiveMatchState {
+    let options = UnifiedOptions::default();
+    initialize_match(
+        lib,
+        setup,
+        rng,
+        true,
+        true,
+        options.context,
+        Some(options),
+        None,
+    )
+}
+
+/// Version-5 default decision policy, also used by production skip-match adapters.
+pub fn auto_play_match_unified(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    rng: &mut impl RngSource,
+) -> MatchResult {
+    auto_play_match_unified_with_options(lib, setup, UnifiedOptions::default(), rng)
+}
+
+/// Diagnostic policy/zone/chain ablations on the same version-5 engine.
+pub fn auto_play_match_unified_with_options(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    options: UnifiedOptions,
+    rng: &mut impl RngSource,
+) -> MatchResult {
+    let mut ms = initialize_match(
+        lib,
+        setup,
+        rng,
+        true,
+        true,
+        options.context,
+        Some(options),
+        None,
+    );
+    while !ms.is_complete {
+        let idx = if options.first_choice {
+            0
+        } else {
+            ms.current_beat()
+                .map(|b| auto_pick_generated_choice(&b.choices, &ms.setup.player_attrs))
+                .unwrap_or(0)
+        };
+        ms = advance_beat(ms, idx, lib, rng);
+    }
+    ms.final_result.expect("unified match finishes")
+}
+
+/// Observer counterpart of the version-5 opportunity ledger.
+pub fn observe_npc_match_unified_with_context(
+    lib: &BeatLibrary,
+    mut setup: MatchSetup,
+    context: goat_core::match_model::MatchContext,
+    rng: &mut impl RngSource,
+) -> MatchResult {
+    setup.sub_context = None;
+    for player in &mut setup.own_squad.players {
+        player.is_pc = false;
+    }
+    setup
+        .own_squad
+        .players
+        .truncate(context.own_players.min(11) as usize);
+    setup
+        .opp_squad
+        .players
+        .truncate(context.opp_players.min(11) as usize);
+    let options = UnifiedOptions {
+        context,
+        ..Default::default()
+    };
+    let ms = initialize_match(lib, setup, rng, true, false, context, Some(options), None);
+    ms.final_result.expect("unified observer finishes")
+}
+
+fn auto_play_model(
+    lib: &BeatLibrary,
+    setup: MatchSetup,
+    rng: &mut impl RngSource,
+    shared_model: bool,
+) -> MatchResult {
+    let mut ms = start_match_model(lib, setup, rng, shared_model);
     while !ms.is_complete {
         let choice_idx = ms
             .current_beat()
@@ -1054,24 +1346,51 @@ fn run_until_decision(ms: &mut ActiveMatchState, lib: &BeatLibrary, rng: &mut im
 
 fn tick(ms: &mut ActiveMatchState, lib: &BeatLibrary, rng: &mut impl RngSource) {
     // 1. Clock.
+    let previous_minute = ms.minute;
     ms.minute = (ms.minute + rng.next_range_u32(TICK_MIN_MINUTES, TICK_MAX_MINUTES)).min(FULL_TIME);
+    ms.tick_minutes = ms.minute - previous_minute;
 
     // 1.5 Substitutions (PA2 M4): side-stream rolls only — never the match RNG.
-    maybe_substitute(ms);
-    maybe_opp_substitute(ms);
+    if ms.realistic.is_some() {
+        // Hit legal roster decision boundaries exactly in the new model only.
+        for boundary in [30, 45, 60, 75, 85, 90] {
+            if previous_minute < boundary && ms.minute > boundary {
+                ms.minute = boundary;
+                break;
+            }
+        }
+        ms.tick_minutes = ms.minute - previous_minute;
+        dated_roster_tick(ms, previous_minute);
+    } else {
+        maybe_substitute(ms);
+        maybe_opp_substitute(ms);
+    }
 
     // 2. Momentum decays toward zero; the conceding side's surge winds down.
     ms.momentum -= ms.momentum / MOMENTUM_DECAY_DIV;
     ms.response_ticks = ms.response_ticks.saturating_sub(1);
 
     // 3. Possession battle.
-    let mut share = possession_share(
-        ms.setup.own_profile.midfield,
-        ms.setup.opp_profile.midfield,
-        ms.momentum,
-        ms.goals_for as i32 - ms.goals_against as i32,
-    ) as i32;
-    if ms.response_ticks > 0 {
+    let mut share = if ms.shared_model {
+        shared_possession_share(
+            &manpower_profile(
+                &ms.setup.own_profile,
+                ms.shared_context
+                    .own_players
+                    .saturating_sub(u8::from(ms.red_card)),
+            ),
+            &manpower_profile(&ms.setup.opp_profile, ms.shared_context.opp_players),
+            ms.momentum,
+        )
+    } else {
+        possession_share(
+            ms.setup.own_profile.midfield,
+            ms.setup.opp_profile.midfield,
+            ms.momentum,
+            ms.goals_for as i32 - ms.goals_against as i32,
+        )
+    } as i32;
+    if !ms.shared_model && ms.response_ticks > 0 {
         share += match ms.response_side {
             Possession::Own => RESPONSE_SHARE_PCT,
             Possession::Opp => -RESPONSE_SHARE_PCT,
@@ -1084,19 +1403,47 @@ fn tick(ms: &mut ActiveMatchState, lib: &BeatLibrary, rng: &mut impl RngSource) 
         Possession::Opp
     };
 
+    if ms.unified.is_some() {
+        use goat_core::match_model::{allocate_opportunity, AttackContext, Venue};
+        let own = ms.possession == Possession::Own;
+        let side = usize::from(!own);
+        let opportunity = allocate_opportunity(
+            side as u8,
+            AttackContext {
+                minutes: ms.tick_minutes,
+                home: ms.shared_context.venue == if own { Venue::Home } else { Venue::Away },
+                players: if own {
+                    ms.shared_context
+                        .own_players
+                        .saturating_sub(u8::from(ms.red_card))
+                } else {
+                    ms.shared_context.opp_players
+                },
+            },
+            rng,
+        );
+        ms.team_observations.attacking_minutes[side] += opportunity.minutes;
+        ms.team_observations.chances[side] += u32::from(opportunity.created);
+        ms.pending_opportunity = Some(opportunity);
+    }
+
     // 4. Zone drift for the possessing side.
     drift_zone(ms, rng);
 
     // 5. Frustration override: a reckless beat hijacks the tick (on-pitch only).
     if ms.pc_on_pitch && ms.force_reckless {
         ms.force_reckless = false;
-        ms.possession = Possession::Opp;
+        if ms.unified.is_none() {
+            ms.possession = Possession::Opp;
+        }
         ms.zone = PitchZone::Defense;
         let lens = make_lens(ms);
         let (sf, sa) = mercy_flags(ms);
         if let Some(beat) = lib.build_beat(&lens, ms.setup.player_role, &ms.setup, sf, sa, rng) {
-            ms.current = Some(beat);
-            return;
+            if let Some(beat) = eligible_unified_beat(ms, beat) {
+                ms.current = Some(beat);
+                return;
+            }
         }
     }
 
@@ -1114,23 +1461,27 @@ fn tick(ms: &mut ActiveMatchState, lib: &BeatLibrary, rng: &mut impl RngSource) 
             } else {
                 0
             };
-        if rng.next_range_u64(1, 100) <= pull as u64 {
+        if ms.unified.is_none_or(|o| o.zone_pull) && rng.next_range_u64(1, 100) <= pull as u64 {
             ms.zone = ROLE_ZONE[role as usize];
-            match ROLE_POSITION_FAMILY[role as usize] {
-                PositionFamily::Forward => ms.possession = Possession::Own,
-                PositionFamily::Defender => {
-                    if rng.next_range_u64(1, 100) <= DEF_PULL_OPP_PCT as u64 {
-                        ms.possession = Possession::Opp;
+            if ms.unified.is_none() {
+                match ROLE_POSITION_FAMILY[role as usize] {
+                    PositionFamily::Forward => ms.possession = Possession::Own,
+                    PositionFamily::Defender => {
+                        if rng.next_range_u64(1, 100) <= DEF_PULL_OPP_PCT as u64 {
+                            ms.possession = Possession::Opp;
+                        }
                     }
+                    PositionFamily::Midfielder => {}
                 }
-                PositionFamily::Midfielder => {}
             }
         }
         let lens = make_lens(ms);
         let (sf, sa) = mercy_flags(ms);
         if let Some(beat) = lib.build_beat(&lens, ms.setup.player_role, &ms.setup, sf, sa, rng) {
-            ms.current = Some(beat);
-            return;
+            if let Some(beat) = eligible_unified_beat(ms, beat) {
+                ms.current = Some(beat);
+                return;
+            }
         }
     }
 
@@ -1145,6 +1496,9 @@ fn tick(ms: &mut ActiveMatchState, lib: &BeatLibrary, rng: &mut impl RngSource) 
 /// Mercy flags for beat building: suppress goal outcomes for a side already
 /// leading by MERCY_LEAD or more.
 fn mercy_flags(ms: &ActiveMatchState) -> (bool, bool) {
+    if ms.unified.is_some() {
+        return (false, false);
+    }
     (
         ms.goals_for >= ms.goals_against + MERCY_LEAD,
         ms.goals_against >= ms.goals_for + MERCY_LEAD,
@@ -1313,6 +1667,16 @@ fn maybe_opp_substitute(ms: &mut ActiveMatchState) {
     });
     if let Some((off, on)) = swap {
         let on_p = ms.setup.opp_squad.bench.remove(on);
+        if let Some(id) = ms.setup.opp_squad.players[off].id {
+            if let Some((start, total)) = ms.npc_stints.get_mut(&id) {
+                if let Some(start) = start.take() {
+                    *total += ms.minute.saturating_sub(start);
+                }
+            }
+        }
+        if let Some(id) = on_p.id {
+            ms.npc_stints.insert(id, (Some(ms.minute), 0));
+        }
         if let Some(id) = on_p.id {
             ms.opp_subs_on.push(id);
         }
@@ -1360,6 +1724,34 @@ fn apply_output_delta(output: i32, delta: i32) -> i32 {
 /// Possession share for the own team, in percent. Includes the score effect:
 /// the trailing side sees more of the ball (desperation football), capped at
 /// ±TRAIL_SHARE_GOALS goals of difference.
+// Numerical shortage lowers midfield coverage and defensive coverage. Attack
+// creation gets the same shortage separately through AttackContext::players.
+fn manpower_profile(profile: &TacticalProfile, players: u8) -> TacticalProfile {
+    let mut effective = *profile;
+    let lines = goat_core::match_model::available_lines(
+        goat_core::match_model::TeamLines {
+            attack: profile.attack,
+            midfield: profile.midfield,
+            defense: profile.defense,
+        },
+        players,
+    );
+    effective.midfield = lines.midfield;
+    effective.defense = lines.defense;
+    effective
+}
+
+fn shared_possession_share(own: &TacticalProfile, opp: &TacticalProfile, momentum: i32) -> u64 {
+    use goat_core::match_model::{possession_per_1000, TeamLines};
+    let lines = |p: &TacticalProfile| TeamLines {
+        attack: p.attack,
+        midfield: p.midfield,
+        defense: p.defense,
+    };
+    (possession_per_1000(lines(own), lines(opp)) as i32 / 10 + momentum / MOMENTUM_SHARE_DIV)
+        .clamp(SHARE_MIN, SHARE_MAX) as u64
+}
+
 fn possession_share(own_mid: u8, opp_mid: u8, momentum: i32, goal_diff: i32) -> u64 {
     let trail = (-goal_diff).clamp(-TRAIL_SHARE_GOALS, TRAIL_SHARE_GOALS) * TRAIL_SHARE_PCT;
     let share = 50
@@ -1426,8 +1818,144 @@ fn involved(ms: &ActiveMatchState, rng: &mut impl RngSource) -> bool {
     rng.next_range_u64(1, 100) <= chance as u64
 }
 
-/// Auto-resolve a tick the PC is not involved in: commentary, plus a goal roll
-/// when the possessing side is deep in attacking territory.
+/// Scoring choices require the interval's allocated opening and matching side.
+fn eligible_unified_beat(ms: &ActiveMatchState, mut beat: GeneratedBeat) -> Option<GeneratedBeat> {
+    if ms.unified.is_some() {
+        beat.choices.retain(|choice| {
+            let events = [choice.success.score_event, choice.failure.score_event];
+            if events.iter().all(Option::is_none) {
+                return true;
+            }
+            let Some(opportunity) = ms.pending_opportunity else {
+                return false;
+            };
+            opportunity.created
+                && events.iter().flatten().all(|event| {
+                    opportunity.side
+                        == match event {
+                            ScoreEvent::GoalFor | ScoreEvent::AssistFor => 0,
+                            ScoreEvent::GoalAgainst => 1,
+                        }
+                })
+                && !(events[0].is_some() && events[1].is_some())
+        });
+    }
+    (!beat.choices.is_empty()).then_some(beat)
+}
+
+fn close_opportunity(
+    ms: &mut ActiveMatchState,
+    mut opportunity: goat_core::match_model::TeamOpportunity,
+    actor: GoalActor,
+    goal: bool,
+    quality: Fixed,
+    execution_success: Option<bool>,
+) {
+    opportunity.quality = quality;
+    let side = opportunity.side as usize;
+    ms.team_observations.goals[side] += u32::from(goal);
+    if matches!(actor, GoalActor::Npc(_)) {
+        ms.npc_observations.attacking_minutes[side] += opportunity.minutes;
+        ms.npc_observations.chances[side] += u32::from(opportunity.created);
+        ms.npc_observations.goals[side] += u32::from(goal);
+    }
+    ms.opportunities.push(ResolvedOpportunity {
+        minute: ms.minute,
+        opportunity,
+        actor,
+        execution_success,
+        goal,
+    });
+}
+
+fn finish_pending_opportunity(
+    ms: &mut ActiveMatchState,
+    lib: &BeatLibrary,
+    rng: &mut impl RngSource,
+) {
+    if let Some(opportunity) = ms.pending_opportunity {
+        let side = if ms.possession == Possession::Own {
+            0
+        } else {
+            1
+        };
+        if opportunity.created && opportunity.side != side {
+            ms.pending_opportunity = None;
+            close_opportunity(ms, opportunity, GoalActor::Pc, false, Fixed::ONE, None);
+        } else {
+            auto_beat(ms, lib, rng);
+        }
+    }
+}
+
+// Semantic pressure changes the quality of the existing chance, not its count.
+const OPPORTUNITY_PRESSURE_PER_POINT: i32 = 5;
+const EXECUTION_QUALITY_SWING: Fixed = Fixed::raw(200);
+const OPPORTUNITY_QUALITY_MIN: i32 = 500;
+const OPPORTUNITY_QUALITY_MAX: i32 = 1500;
+fn unified_scoring_contest(
+    ms: &ActiveMatchState,
+    choice: &GeneratedChoice,
+    context_mod: i32,
+    execution_success: bool,
+) -> Option<(bool, Fixed)> {
+    let opportunity = ms.pending_opportunity?;
+    if !opportunity.created {
+        return None;
+    }
+    use goat_core::match_model::conversion_per_1000;
+    let attr = ms.setup.player_attrs[choice.primary as usize]
+        .to_int()
+        .clamp(1, 99) as u8;
+    let stamina_mod = if ms.stamina.to_int() < 30 {
+        (ms.stamina.to_int() - 30) / 2
+    } else {
+        0
+    };
+    let modifiers = ms.headspace.contest_mod() + stamina_mod + context_mod;
+    if choice.success.score_event.is_some() {
+        let defense =
+            manpower_profile(&ms.setup.opp_profile, ms.shared_context.opp_players).defense;
+        let quality = Fixed::raw(
+            (1000
+                + (defense as i32 - choice.difficulty as i32 + modifiers)
+                    * OPPORTUNITY_PRESSURE_PER_POINT)
+                .clamp(OPPORTUNITY_QUALITY_MIN, OPPORTUNITY_QUALITY_MAX),
+        );
+        let quality = quality
+            * (if execution_success {
+                Fixed::ONE + EXECUTION_QUALITY_SWING
+            } else {
+                Fixed::ONE - EXECUTION_QUALITY_SWING
+            });
+        Some((
+            opportunity.conversion_roll < conversion_per_1000(attr, defense, quality),
+            quality,
+        ))
+    } else if choice.failure.score_event.is_some() {
+        let attack = ms.setup.opp_profile.attack;
+        let quality = Fixed::raw(
+            (1000
+                + (choice.difficulty as i32 - attack as i32 - modifiers)
+                    * OPPORTUNITY_PRESSURE_PER_POINT)
+                .clamp(OPPORTUNITY_QUALITY_MIN, OPPORTUNITY_QUALITY_MAX),
+        );
+        let quality = quality
+            * (if execution_success {
+                Fixed::ONE - EXECUTION_QUALITY_SWING
+            } else {
+                Fixed::ONE + EXECUTION_QUALITY_SWING
+            });
+        Some((
+            opportunity.conversion_roll >= conversion_per_1000(attack, attr, quality),
+            quality,
+        ))
+    } else {
+        None
+    }
+}
+
+/// NPC commentary and finishing; unified play consumes the reserved opportunity.
 fn auto_beat(ms: &mut ActiveMatchState, lib: &BeatLibrary, rng: &mut impl RngSource) {
     let (possession, zone) = (ms.possession, ms.zone);
     let (beat_id, mut text, opp_name, scorer_name, assist_name, scorer_actor) = {
@@ -1473,7 +2001,7 @@ fn auto_beat(ms: &mut ActiveMatchState, lib: &BeatLibrary, rng: &mut impl RngSou
     // moments are never decisive, but keep the record accurate for the recap).
     let goals_for_before = ms.goals_for;
     let goals_against_before = ms.goals_against;
-    if attacking {
+    if attacking || ms.shared_model {
         let (att, def) = match ms.possession {
             Possession::Own => (ms.setup.own_profile.attack, ms.setup.opp_profile.defense),
             Possession::Opp => (ms.setup.opp_profile.attack, ms.setup.own_profile.defense),
@@ -1506,7 +2034,110 @@ fn auto_beat(ms: &mut ActiveMatchState, lib: &BeatLibrary, rng: &mut impl RngSou
         } else {
             p
         };
-        if rng.next_range_u64(1, 100) <= p.max(1) {
+        let scored = if ms.unified.is_some() {
+            let opportunity = ms
+                .pending_opportunity
+                .take()
+                .expect("one opportunity per tick");
+            let (attack, defense) = match opportunity.side {
+                0 => (
+                    ms.setup.own_profile.attack,
+                    manpower_profile(&ms.setup.opp_profile, ms.shared_context.opp_players).defense,
+                ),
+                _ => (
+                    ms.setup.opp_profile.attack,
+                    manpower_profile(
+                        &ms.setup.own_profile,
+                        ms.shared_context
+                            .own_players
+                            .saturating_sub(u8::from(ms.red_card)),
+                    )
+                    .defense,
+                ),
+            };
+            let goal = opportunity.created
+                && opportunity.conversion_roll
+                    < goat_core::match_model::conversion_per_1000(
+                        attack,
+                        defense,
+                        opportunity.quality,
+                    );
+            close_opportunity(
+                ms,
+                opportunity,
+                scorer_actor,
+                goal,
+                opportunity.quality,
+                None,
+            );
+            goal
+        } else if ms.shared_model {
+            use goat_core::match_model::{sample_attack, AttackContext, TeamLines};
+            let lines = |profile: &TacticalProfile| TeamLines {
+                attack: profile.attack,
+                midfield: profile.midfield,
+                defense: profile.defense,
+            };
+            let (own, opp) = match possession {
+                Possession::Own => (
+                    lines(&manpower_profile(
+                        &ms.setup.own_profile,
+                        ms.shared_context
+                            .own_players
+                            .saturating_sub(u8::from(ms.red_card)),
+                    )),
+                    lines(&manpower_profile(
+                        &ms.setup.opp_profile,
+                        ms.shared_context.opp_players,
+                    )),
+                ),
+                Possession::Opp => (
+                    lines(&manpower_profile(
+                        &ms.setup.opp_profile,
+                        ms.shared_context.opp_players,
+                    )),
+                    lines(&manpower_profile(
+                        &ms.setup.own_profile,
+                        ms.shared_context
+                            .own_players
+                            .saturating_sub(u8::from(ms.red_card)),
+                    )),
+                ),
+            };
+            // Detailed decisions account for PC opportunities separately; background
+            // flow uses the same NPC attack kernel, without legacy mercy multipliers.
+            let (chance, goal) = sample_attack(
+                own,
+                opp,
+                AttackContext {
+                    minutes: ms.tick_minutes,
+                    home: match possession {
+                        Possession::Own => {
+                            ms.shared_context.venue == goat_core::match_model::Venue::Home
+                        }
+                        Possession::Opp => {
+                            ms.shared_context.venue == goat_core::match_model::Venue::Away
+                        }
+                    },
+                    players: match possession {
+                        Possession::Own => ms
+                            .shared_context
+                            .own_players
+                            .saturating_sub(u8::from(ms.red_card)),
+                        Possession::Opp => ms.shared_context.opp_players,
+                    },
+                },
+                rng,
+            );
+            let side = usize::from(possession == Possession::Opp);
+            ms.npc_observations.attacking_minutes[side] += ms.tick_minutes;
+            ms.npc_observations.chances[side] += u32::from(chance);
+            ms.npc_observations.goals[side] += u32::from(goal);
+            goal
+        } else {
+            rng.next_range_u64(1, 100) <= p.max(1)
+        };
+        if scored {
             let ev = match ms.possession {
                 Possession::Own => ScoreEvent::GoalFor,
                 Possession::Opp => ScoreEvent::GoalAgainst,
@@ -1578,7 +2209,7 @@ fn resolve_choice(
     );
     let context_mod = desp_mod + ms.momentum / MOMENTUM_CONTEST_DIV;
 
-    let success = resolve_contest(
+    let execution_success = resolve_contest(
         ms.setup.player_attrs[choice.primary as usize],
         choice.difficulty,
         &ms.headspace,
@@ -1586,15 +2217,61 @@ fn resolve_choice(
         context_mod,
         rng,
     );
-    let outcome = if success {
+    let scoring = if ms.unified.is_some() {
+        unified_scoring_contest(ms, choice, context_mod, execution_success)
+    } else {
+        None
+    };
+    let success = scoring
+        .map(|(success, _)| success)
+        .unwrap_or(execution_success);
+    let semantic_outcome = if success {
         &choice.success
     } else {
         &choice.failure
     };
+    let mut resolved_outcome = (if execution_success {
+        &choice.success
+    } else {
+        &choice.failure
+    })
+    .clone();
+    if scoring.is_some() {
+        resolved_outcome.score_event = semantic_outcome.score_event;
+        resolved_outcome.text = semantic_outcome.text.clone();
+        if semantic_outcome.score_event.is_none() && execution_success != success {
+            resolved_outcome.text = if choice.success.score_event.is_some() {
+                if choice
+                    .success_credit
+                    .is_some_and(|credit| credit.assist == Some(GoalActor::Pc))
+                {
+                    lib.raw.opportunity_text.delivery_unconverted.clone()
+                } else {
+                    lib.raw.opportunity_text.finish_unconverted.clone()
+                }
+            } else {
+                lib.raw.opportunity_text.defence_unconverted.clone()
+            };
+        }
+    }
+    let outcome = &resolved_outcome;
+
+    if let Some((_, quality)) = scoring {
+        if let Some(opportunity) = ms.pending_opportunity.take() {
+            close_opportunity(
+                ms,
+                opportunity,
+                GoalActor::Pc,
+                outcome.score_event.is_some(),
+                quality,
+                Some(execution_success),
+            );
+        }
+    }
 
     // Danger-man duel accounting (counter-only — no RNG, no output effect).
     if let Some(name) = &beat.danger_man {
-        if success {
+        if execution_success {
             ms.danger_duels_won += 1;
         } else {
             ms.danger_duels_lost += 1;
@@ -1667,11 +2344,13 @@ fn resolve_choice(
     // strength, so a hot streak helps but doesn't run the whole game.
     ms.momentum = (ms.momentum + outcome.momentum_delta as i32 / PC_MOMENTUM_DIV)
         .clamp(-MOMENTUM_MAX, MOMENTUM_MAX);
-    if let Some(p) = outcome.possession_to {
-        ms.possession = p;
-    }
-    if let Some(z) = outcome.zone_to {
-        ms.zone = z;
+    if ms.unified.is_none() || outcome.score_event.is_none() {
+        if let Some(p) = outcome.possession_to {
+            ms.possession = p;
+        }
+        if let Some(z) = outcome.zone_to {
+            ms.zone = z;
+        }
     }
 
     award_familiarity_xp(ms, choice.primary);
@@ -1716,20 +2395,46 @@ fn resolve_choice(
     // Chain: the outcome springs an immediate follow-up beat (auto-resolved,
     // capped at CHAIN_MAX per tick so the player always gets control back).
     if let Some(chain_side) = outcome.chain {
-        if chain_depth < CHAIN_MAX && !ms.red_card && ms.minute < FULL_TIME {
+        if (ms.unified.is_none() || outcome.score_event.is_none())
+            && ms.unified.is_none_or(|o| o.chains)
+            && chain_depth < CHAIN_MAX
+            && !ms.red_card
+            && ms.minute < FULL_TIME
+        {
             ms.possession = chain_side;
             let lens = make_lens(ms);
             let (sf, sa) = mercy_flags(ms);
             if let Some(next) = lib.build_beat(&lens, ms.setup.player_role, &ms.setup, sf, sa, rng)
             {
-                let idx = auto_pick_generated_choice(&next.choices, &ms.setup.player_attrs);
-                resolve_choice(ms, &next, idx, lib, rng, chain_depth + 1);
+                if let Some(next) = eligible_unified_beat(ms, next) {
+                    let idx = if ms.unified.is_some_and(|o| o.first_choice) {
+                        0
+                    } else {
+                        auto_pick_generated_choice(&next.choices, &ms.setup.player_attrs)
+                    };
+                    resolve_choice(ms, &next, idx, lib, rng, chain_depth + 1);
+                }
             }
         }
     }
 }
 
 fn apply_card(ms: &mut ActiveMatchState, card: DisciplineEvent) {
+    if let Some(live) = ms.realistic.as_mut() {
+        live.cards.push(goat_core::discipline::NpcCardEvent {
+            season: live.fixture.season,
+            competition_id: live.fixture.competition,
+            pop_idx: PC_MATCH_ID,
+            fixture_id: live.fixture.workload_id,
+            epoch_day: live.fixture.day,
+            minute: ms.minute as u8,
+            kind: match card {
+                DisciplineEvent::YellowCard => 0,
+                DisciplineEvent::RedCard if ms.yellow_cards > 0 => 1,
+                DisciplineEvent::RedCard => 2,
+            },
+        });
+    }
     match card {
         DisciplineEvent::YellowCard => ms.yellow_cards += 1,
         DisciplineEvent::RedCard => {
@@ -1742,7 +2447,16 @@ fn apply_card(ms: &mut ActiveMatchState, card: DisciplineEvent) {
                 }
                 ms.sub_exhausted = true;
             }
-            finalize(ms);
+            if ms.shared_model {
+                // Dismissal is not a substitution: remove the PC without a replacement.
+                ms.setup.own_squad.players.retain(|player| !player.is_pc);
+                ms.current = None;
+                ms.force_reckless = false;
+                ms.sub_exhausted = true;
+            } else {
+                // Explicit legacy replay keeps its frozen stopping behavior.
+                finalize(ms);
+            }
         }
     }
 }
@@ -1772,6 +2486,34 @@ fn build_result(ms: &ActiveMatchState) -> MatchResult {
         ms.player_output
     };
     MatchResult {
+        npc_cards: ms.realistic.as_ref().map_or_else(Vec::new, |live| {
+            live.cards
+                .iter()
+                .filter(|c| c.pop_idx != PC_MATCH_ID)
+                .copied()
+                .collect()
+        }),
+        pc_cards: ms.realistic.as_ref().map_or_else(Vec::new, |live| {
+            live.cards
+                .iter()
+                .filter(|c| c.pop_idx == PC_MATCH_ID)
+                .copied()
+                .collect()
+        }),
+        npc_substitutions: ms.realistic.as_ref().map_or_else(
+            || [Vec::new(), Vec::new()],
+            |live| {
+                live.teams
+                    .each_ref()
+                    .map(|team| team.substitutions().to_vec())
+            },
+        ),
+        keeper_ids: ms.realistic.as_ref().map_or([None, None], |live| {
+            live.teams.each_ref().map(|team| team.keeper_id())
+        }),
+        team_observations: ms.team_observations,
+        opportunities: ms.opportunities.clone(),
+        npc_observations: ms.npc_observations,
         player_output,
         goals_for: ms.goals_for,
         goals_against: ms.goals_against,
@@ -1782,6 +2524,28 @@ fn build_result(ms: &ActiveMatchState) -> MatchResult {
         goal_credits: ms.goal_credits.clone(),
         minutes_played,
         opp_subs_on: ms.opp_subs_on.clone(),
+        npc_minutes: if let Some(live) = &ms.realistic {
+            live.teams
+                .iter()
+                .flat_map(|team| team.appearances().iter())
+                .filter(|a| a.player != PC_MATCH_ID)
+                .map(|a| goat_core::history::NpcMinutes {
+                    pop_idx: a.player,
+                    minutes: a.minutes,
+                })
+                .collect()
+        } else {
+            ms.npc_stints
+                .iter()
+                .map(
+                    |(&pop_idx, &(start, total))| goat_core::history::NpcMinutes {
+                        pop_idx,
+                        minutes: (total + start.map_or(0, |start| ms.minute.saturating_sub(start)))
+                            .min(FULL_TIME) as u16,
+                    },
+                )
+                .collect()
+        },
         danger_duels_won: ms.danger_duels_won,
         danger_duels_lost: ms.danger_duels_lost,
         danger_man_name: ms.danger_man_name.clone(),
@@ -2089,4 +2853,478 @@ pub fn stub_strength(club: &str) -> u8 {
         .position(|&c| c == club)
         .map(|i| STUB_CLUB_STRENGTHS[i])
         .unwrap_or(50)
+}
+
+/// A per-match sentinel only; it is never persisted as an NPC identity.
+pub const PC_MATCH_ID: u32 = u32::MAX;
+#[derive(Debug, Clone)]
+struct DatedMatch {
+    teams: [goat_core::npc_match::LiveTeam; 2],
+    roster: [Vec<goat_core::competitions::RosterPlayer>; 2],
+    fixture: goat_core::competitions::DatedFixture,
+    cards: Vec<goat_core::discipline::NpcCardEvent>,
+    rng: GoatRng,
+}
+fn dated_sheet(
+    team: &goat_core::npc_match::LiveTeam,
+    players: &[goat_core::competitions::RosterPlayer],
+) -> SquadSheet {
+    let active = team.active_ids();
+    let keeper = team.keeper_id();
+    let convert = |p: &goat_core::competitions::RosterPlayer| SquadPlayer {
+        name: p.name.clone(),
+        position: if keeper == Some(p.id) {
+            crate::squad::POS_KEEPER
+        } else {
+            p.position
+        },
+        attrs: p.attrs,
+        is_pc: p.id == PC_MATCH_ID,
+        id: if p.id == PC_MATCH_ID {
+            None
+        } else {
+            Some(p.id)
+        },
+        form: p.form,
+    };
+    SquadSheet {
+        players: active
+            .iter()
+            .filter_map(|id| players.iter().find(|p| p.id == *id))
+            .map(convert)
+            .collect(),
+        bench: players
+            .iter()
+            .filter(|p| !active.contains(&p.id) && !p.banned)
+            .map(convert)
+            .collect(),
+    }
+}
+/// Core setup builder: names/availability come from the dated roster, not a renderer.
+pub fn dated_match_setup(
+    state: &goat_core::state::WorldState,
+    roster: &goat_core::competitions::MatchRoster,
+    traits: PlayerTraits,
+) -> MatchSetup {
+    let view = state.pc_display_view();
+    let own = roster.pc_side.unwrap_or(0) as usize;
+    let role = match roster.pc_position {
+        0 => RoleId::CentreBack,
+        1 => RoleId::CentralMid,
+        _ => RoleId::CompleteForward,
+    };
+    let mut ref_rng = GoatRng::new(state.world_seed ^ roster.fixture.id ^ 0x5245_4645_5245_4500);
+    MatchSetup {
+        player_role: role,
+        player_attrs: view.current,
+        player_familiarity: view.familiarity,
+        own_profile: roster.profiles[own],
+        opp_profile: roster.profiles[1 - own],
+        opp_name: "Opposition",
+        form: state.pc_form,
+        player_aggression: view.current[AttrId::Aggression as usize]
+            .to_int()
+            .clamp(1, 99) as u8,
+        ref_personality: RefPersonality::from_rng(&mut ref_rng),
+        dirty_rep: state.pc_discipline_rep,
+        player_traits: traits,
+        staff_mods: state.pc_staff_mods,
+        own_squad: SquadSheet {
+            players: Vec::new(),
+            bench: Vec::new(),
+        },
+        opp_squad: SquadSheet {
+            players: Vec::new(),
+            bench: Vec::new(),
+        },
+        sub_context: None,
+    }
+}
+/// Opt-in SIM14 beat adapter with the same keeper/substitution rules as NPC matches.
+/// Legacy shared/unified entry points and their RNG draws remain unchanged.
+pub fn start_match_dated(
+    lib: &BeatLibrary,
+    mut setup: MatchSetup,
+    roster: goat_core::competitions::MatchRoster,
+    seed: u64,
+    rng: &mut impl RngSource,
+) -> ActiveMatchState {
+    use goat_core::{
+        competitions::RosterPlayer,
+        npc_match::{Candidate, LiveTeam},
+    };
+    let own = roster.pc_side.unwrap_or(0) as usize;
+    let mut players = [roster.teams[own].clone(), roster.teams[1 - own].clone()];
+    let rating = roster.pc_rating as i32;
+    players[0].push(RosterPlayer {
+        id: PC_MATCH_ID,
+        name: "You".into(),
+        attrs: setup.player_attrs,
+        position: roster.pc_position,
+        keeper: false,
+        rating: rating.clamp(1, 99) as u8,
+        form: setup.form.to_int(),
+        keeping: 1,
+        energy: roster.pc_energy,
+        aggression: setup.player_aggression,
+        returning: roster.pc_returning,
+        banned: !roster.pc_eligible || roster.pc_side.is_none(),
+    });
+    let candidates = players.each_ref().map(|team| {
+        team.iter()
+            .map(|p| Candidate {
+                player: p.id,
+                position: p.position,
+                keeper: p.keeper,
+                rating: p.rating,
+                keeping: p.keeping,
+                energy: p.energy,
+                stamina: p.attrs[AttrId::Stamina as usize].to_int().clamp(1, 99) as u8,
+                aggression: p.aggression,
+                returning: p.returning,
+                banned: p.banned,
+            })
+            .collect::<Vec<_>>()
+    });
+    let teams = [
+        LiveTeam::new(&candidates[0], setup.own_profile),
+        LiveTeam::new(&candidates[1], setup.opp_profile),
+    ];
+    setup.own_squad = dated_sheet(&teams[0], &players[0]);
+    setup.opp_squad = dated_sheet(&teams[1], &players[1]);
+    setup.sub_context = Some(SubContext {
+        pc_starts_on_bench: !teams[0].active_ids().contains(&PC_MATCH_ID),
+        seed,
+        manager_patience: 50,
+        manager_trust: 50,
+        pc_returning_from_injury: roster.pc_returning,
+    });
+    for (profile, team) in [&mut setup.own_profile, &mut setup.opp_profile]
+        .into_iter()
+        .zip(&teams)
+    {
+        let lines = team.unscaled_lines(0, 0);
+        profile.attack = lines.attack;
+        profile.midfield = lines.midfield;
+        profile.defense = lines.defense;
+    }
+    let context = goat_core::match_model::MatchContext {
+        venue: if own == 0 {
+            goat_core::match_model::Venue::Home
+        } else {
+            goat_core::match_model::Venue::Away
+        },
+        own_players: teams[0].active_ids().len() as u8,
+        opp_players: teams[1].active_ids().len() as u8,
+    };
+    let options = UnifiedOptions {
+        context,
+        ..Default::default()
+    };
+    let live = DatedMatch {
+        teams,
+        roster: players,
+        fixture: roster.fixture,
+        cards: Vec::new(),
+        rng: GoatRng::new(seed ^ 0x4C49_5645_524F_5354),
+    };
+    initialize_match(
+        lib,
+        setup,
+        rng,
+        true,
+        true,
+        context,
+        Some(options),
+        Some(live),
+    )
+}
+fn dated_roster_tick(ms: &mut ActiveMatchState, previous: u32) {
+    let mut live = ms.realistic.take().unwrap();
+    let minute = previous as u8;
+    if ms.red_card {
+        live.teams[0].dismiss(PC_MATCH_ID, minute);
+    }
+    for (side, team) in live.teams.iter_mut().enumerate() {
+        let deficit = if side == 0 {
+            ms.goals_against as i32 - ms.goals_for as i32
+        } else {
+            ms.goals_for as i32 - ms.goals_against as i32
+        };
+        team.substitute(minute, deficit);
+        if minute > 0 {
+            let rules = goat_core::npc_match::MatchRules {
+                yellow_per_1000: 80 * ms.tick_minutes / 5,
+                red_per_1000: ms.tick_minutes.div_ceil(5),
+            };
+            if let Some(card) = team.foul(minute, rules, Some(PC_MATCH_ID), &mut live.rng) {
+                live.cards.push(goat_core::discipline::NpcCardEvent {
+                    season: live.fixture.season,
+                    competition_id: live.fixture.competition,
+                    pop_idx: card.player,
+                    fixture_id: live.fixture.workload_id,
+                    epoch_day: live.fixture.day,
+                    minute: card.minute,
+                    kind: card.kind,
+                });
+            }
+        }
+    }
+    let pc_active = live.teams[0].active_ids().contains(&PC_MATCH_ID) && !ms.red_card;
+    let saved_minute = ms.minute;
+    ms.minute = previous;
+    if pc_active && !ms.pc_on_pitch {
+        sub_pc_on(ms, "The manager sends you on.");
+    }
+    if !pc_active && ms.pc_on_pitch {
+        sub_pc_off(ms, "Your shift is over; the team plays on.");
+    }
+    ms.minute = saved_minute;
+    ms.setup.own_squad = dated_sheet(&live.teams[0], &live.roster[0]);
+    ms.setup.opp_squad = dated_sheet(&live.teams[1], &live.roster[1]);
+    ms.shared_context.own_players = live.teams[0].active_ids().len() as u8 + u8::from(ms.red_card);
+    ms.shared_context.opp_players = live.teams[1].active_ids().len() as u8;
+    for (side, profile) in [&mut ms.setup.own_profile, &mut ms.setup.opp_profile]
+        .into_iter()
+        .enumerate()
+    {
+        let score = if side == 0 {
+            ms.goals_for as i32 - ms.goals_against as i32
+        } else {
+            ms.goals_against as i32 - ms.goals_for as i32
+        };
+        let lines = live.teams[side].unscaled_lines(score, minute);
+        profile.attack = lines.attack;
+        profile.midfield = lines.midfield;
+        profile.defense = lines.defense;
+    }
+    for team in &mut live.teams {
+        team.elapse(ms.tick_minutes as u16);
+    }
+    ms.realistic = Some(live);
+}
+
+/// Convert finalized named-match observations to canonical world bookkeeping.
+/// No new draws or injury/development rolls occur here.
+pub fn dated_match_receipt(
+    result: &MatchResult,
+    roster: &goat_core::competitions::MatchRoster,
+) -> goat_core::competitions::DatedMatchReceipt {
+    use goat_core::{
+        competitions::{DatedMatchReceipt, FixtureResult},
+        history::NpcMatchLoad,
+        state::NpcMatchCredit,
+    };
+    let own = roster.pc_side.unwrap_or(0) as usize;
+    let goals = if own == 0 {
+        [result.goals_for, result.goals_against]
+    } else {
+        [result.goals_against, result.goals_for]
+    };
+    let pc_goals = result
+        .goal_credits
+        .iter()
+        .filter(|g| g.scorer == GoalActor::Pc)
+        .count() as u32;
+    let pc_assists = result
+        .goal_credits
+        .iter()
+        .filter(|g| g.assist == Some(GoalActor::Pc))
+        .count() as u32;
+    let mut credits = Vec::new();
+    let mut loads = Vec::new();
+    for (side, players) in roster.teams.iter().enumerate() {
+        for player in players {
+            let minutes = result
+                .npc_minutes
+                .iter()
+                .find(|m| m.pop_idx == player.id)
+                .map_or(0, |m| m.minutes);
+            loads.push(NpcMatchLoad {
+                competition_id: roster.fixture.competition,
+                pop_idx: player.id,
+                fixture_id: roster.fixture.workload_id,
+                epoch_day: roster.fixture.day,
+                minutes,
+            });
+            if minutes > 0 {
+                credits.push(NpcMatchCredit {
+                    pop_idx: player.id,
+                    goals: result
+                        .goal_credits
+                        .iter()
+                        .filter(|g| g.scorer == GoalActor::Npc(Some(player.id)))
+                        .count() as u8,
+                    assists: result
+                        .goal_credits
+                        .iter()
+                        .filter(|g| g.assist == Some(GoalActor::Npc(Some(player.id))))
+                        .count() as u8,
+                    result: if goals[side] > goals[1 - side] {
+                        1
+                    } else if goals[side] < goals[1 - side] {
+                        -1
+                    } else {
+                        0
+                    },
+                });
+            }
+        }
+    }
+    DatedMatchReceipt {
+        result: FixtureResult {
+            fixture: roster.fixture.clone(),
+            goals,
+            winner: None,
+            detailed: true,
+        },
+        credits,
+        loads,
+        cards: result.npc_cards.clone(),
+        pc_cards: result.pc_cards.clone(),
+        pc_goals,
+        pc_assists,
+        pc_output: result.player_output,
+        pc_minutes: result.minutes_played,
+        familiarity_xp: result.familiarity_xp,
+        decisive: result.moments.iter().filter(|m| is_decisive(m)).count() as u32,
+        clutch: result.moments.iter().filter(|m| is_clutch(m)).count() as u32,
+    }
+}
+
+#[cfg(test)]
+mod dated_tests {
+    use super::*;
+    use goat_core::competitions::{DatedFixture, MatchRoster, RosterPlayer};
+    fn roster() -> MatchRoster {
+        MatchRoster {
+            profiles: [
+                TacticalProfile::derive(60, 0, 42),
+                TacticalProfile::derive(60, 1, 42),
+            ],
+            pc_side: Some(0),
+            pc_position: 2,
+            pc_rating: 99,
+            pc_energy: 100,
+            pc_returning: false,
+            pc_eligible: true,
+            fixture: DatedFixture {
+                id: 99,
+                workload_id: 99,
+                season: 1,
+                competition: 2,
+                region: 0,
+                round: 0,
+                slot: 0,
+                stage: 1,
+                leg: 1,
+                original_day: 100,
+                day: 100,
+                home: 0,
+                away: 1,
+                priority: 3,
+            },
+            teams: [0, 1].map(|side| {
+                (0..25)
+                    .map(|i| RosterPlayer {
+                        id: side * 25 + i,
+                        name: format!("NPC {side}:{i}"),
+                        attrs: [Fixed::from_int(60); NUM_ATTRS],
+                        position: (i % 3) as u8,
+                        keeper: i >= 23,
+                        rating: 60,
+                        form: 50,
+                        keeping: 70,
+                        energy: 100,
+                        aggression: 30,
+                        returning: false,
+                        banned: false,
+                    })
+                    .collect()
+            }),
+            cards: vec![],
+        }
+    }
+    fn setup(roster: &MatchRoster) -> MatchSetup {
+        let mut state = goat_core::state::WorldState::new();
+        let player = goat_core::player::PlayerView {
+            current: [Fixed::from_int(99); NUM_ATTRS],
+            ..Default::default()
+        };
+        state.pc_player_id = Some(state.players.push(player));
+        dated_match_setup(&state, roster, PlayerTraits::default())
+    }
+    fn finish(
+        mut active: ActiveMatchState,
+        lib: &BeatLibrary,
+        rng: &mut GoatRng,
+    ) -> ActiveMatchState {
+        for _ in 0..500 {
+            if active.is_complete {
+                return active;
+            }
+            active = advance_beat(active, 0, lib, rng);
+        }
+        panic!("dated match failed to reach full time");
+    }
+    #[test]
+    fn pc_red_continues_named_npcs_to_full_time() {
+        let lib = BeatLibrary::load(include_str!("../../../beats.json")).unwrap();
+        let roster = roster();
+        let mut rng = GoatRng::new(42);
+        let mut active = start_match_dated(&lib, setup(&roster), roster.clone(), 42, &mut rng);
+        assert!(active.pc_on_pitch);
+        let sent_off = active.minute;
+        apply_card(&mut active, DisciplineEvent::RedCard);
+        assert!(!active.is_complete);
+        active = finish(active, &lib, &mut rng);
+        assert_eq!(active.current_minute(), 90);
+        let result = active.final_result.as_ref().unwrap();
+        assert!(result.red_card);
+        assert_eq!(result.minutes_played, sent_off);
+        assert!(result.npc_minutes.iter().any(|p| p.minutes == 90));
+        assert!(result
+            .npc_minutes
+            .iter()
+            .all(|p| p.pop_idx != PC_MATCH_ID && p.minutes <= 90));
+        let receipt = dated_match_receipt(result, &roster);
+        assert_eq!(receipt.loads.len(), 50);
+        assert_eq!(
+            receipt.credits.iter().map(|c| c.goals as u32).sum::<u32>() + receipt.pc_goals,
+            result.goals_for + result.goals_against
+        );
+        assert_eq!(receipt.pc_cards.len(), 1);
+    }
+    #[test]
+    fn missing_keeper_uses_legal_emergency_and_substitution_budget() {
+        let lib = BeatLibrary::load(include_str!("../../../beats.json")).unwrap();
+        let mut roster = roster();
+        for p in &mut roster.teams[1] {
+            if p.keeper {
+                p.banned = true;
+            }
+        }
+        let mut rng = GoatRng::new(7);
+        let active = start_match_dated(&lib, setup(&roster), roster.clone(), 7, &mut rng);
+        assert!(active.realistic.as_ref().unwrap().teams[1]
+            .keeper_id()
+            .is_some());
+        let active = finish(active, &lib, &mut rng);
+        let result = active.final_result.unwrap();
+        for subs in result.npc_substitutions {
+            assert!(subs.len() <= 5);
+            let windows = subs
+                .iter()
+                .filter(|s| s.minute != 45)
+                .map(|s| s.minute)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(windows.len() <= 3);
+        }
+        for p in roster.teams[1].iter().filter(|p| p.keeper) {
+            assert!(result
+                .npc_minutes
+                .iter()
+                .all(|m| m.pop_idx != p.id || m.minutes == 0));
+        }
+    }
 }

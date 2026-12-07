@@ -15,6 +15,7 @@ use goat_core::player::PlayerView;
 use goat_core::positions::PrimaryPosition;
 use goat_fixed::Fixed;
 use goat_rng::{GoatRng, RngSource};
+use std::cell::RefCell;
 
 /// Age (years) at which a background player retires; past it, lazy-promote refuses so a
 /// retired identity can never re-enter the live world as an active player.
@@ -44,10 +45,42 @@ fn roll_potential_ovr(rng: &mut GoatRng, club_strength: u8) -> u8 {
     (base + variance).clamp(POTENTIAL_MIN as i32, POTENTIAL_MAX as i32) as u8
 }
 
+type FixtureDateBinding = (u32, Vec<(u64, u64, u32, u32, u32, u32)>);
+type DevelopmentCache = Option<(u32, [Fixed; goat_core::attrs::NUM_ATTRS], u8)>;
+
 /// Background population as parallel columns. Index `i` identifies one player across all
 /// columns — there is no per-player struct.
 #[derive(Debug, Clone, Default)]
 pub struct Population {
+    fixture_date_binding: FixtureDateBinding,
+    registration_fixtures: Vec<Vec<crate::workload::MatchDose>>,
+    pub(crate) dated_rosters: bool,
+    pub(crate) original_clubs: Vec<u16>,
+    pub(crate) affiliations: std::collections::BTreeMap<usize, Vec<(u32, u16)>>,
+    pub(crate) contract_ends: Vec<u32>,
+    dated_exposure: bool,
+    sampled_health: bool,
+    scheduled_load: bool,
+    chronology: Option<goat_core::chronology::Chronology>,
+    dated_fixtures: RefCell<Vec<Vec<crate::workload::MatchDose>>>,
+    fixture_days: RefCell<std::collections::BTreeMap<u64, u32>>,
+    fixture_seasons: std::cell::Cell<u32>,
+    calendar_through_day: std::cell::Cell<u32>,
+    week_cycles: RefCell<Vec<u32>>,
+    entry_days: Vec<u32>,
+    entry_cycles: Vec<u32>,
+    retirement_days: Vec<u32>,
+    load_world_seed: u64,
+    observed_loads: crate::workload::LoadColumns,
+    fixture_overrides: std::collections::BTreeMap<(usize, u64), u32>,
+    availability_cache: RefCell<Vec<Option<(u32, u32, u32)>>>,
+    life_cache: RefCell<Vec<Option<(u32, crate::npc_life::NpcHealthState)>>>,
+    exposures: crate::exposure::ExposureColumns,
+
+    /// Empty for the frozen legacy model. New populations use shared development.
+    shared_facilities: Vec<Fixed>,
+    /// Derived cache only: discarded/rebuilt freely, never part of saved identity.
+    shared_cache: RefCell<Vec<DevelopmentCache>>,
     /// Per-player deterministic seed; everything derivable is recomputed from this.
     pub seed: Vec<u64>,
     /// Club index into `CLUBS`.
@@ -56,6 +89,8 @@ pub struct Population {
     pub nation: Vec<u8>,
     /// Primary position: 0 = Defender, 1 = Midfielder, 2 = Forward.
     pub position: Vec<u8>,
+    /// NPC-only keeping specialization; legacy outfield paths ignore this derived flag.
+    pub goalkeeper: Vec<bool>,
     /// Age in weeks at genesis (birth data is the stored residue; age advances by date).
     pub birth_age_weeks: Vec<u32>,
     /// Headline potential OVR (1–99). Cached identity column; the per-attribute potential
@@ -174,6 +209,7 @@ pub fn genesis(world_seed: u64, world: &WorldGenesis) -> Population {
             pop.club.push(club_id as u16);
             pop.nation.push(club.nation as u8);
             pop.position.push(position);
+            pop.goalkeeper.push(slot + 2 >= club.squad_size as usize);
             pop.birth_age_weeks.push(birth_age_weeks);
             pop.potential_ovr.push(potential_ovr);
             pop.intake_week.push(0);
@@ -184,6 +220,62 @@ pub fn genesis(world_seed: u64, world: &WorldGenesis) -> Population {
         }
     }
 
+    pop
+}
+
+/// New-version population: preserve identity draws, share PC development laws.
+pub fn genesis_shared(world_seed: u64, world: &WorldGenesis) -> Population {
+    let mut pop = genesis(world_seed, world);
+    pop.shared_facilities = pop
+        .club
+        .iter()
+        .map(|&club| world.clubs[club as usize].facilities_mult())
+        .collect();
+    pop.shared_cache = RefCell::new(vec![None; pop.len()]);
+    pop
+}
+
+/// Version 6: dated exposure and shared expected health. Version 3–5 factory remains frozen.
+pub fn genesis_developed(world_seed: u64, world: &WorldGenesis) -> Population {
+    let mut pop = genesis_shared(world_seed, world);
+    pop.dated_exposure = true;
+    pop.exposures.heads = vec![None; pop.len()];
+    pop
+}
+
+/// Version 7: individual weekly training, energy and dated injuries after intake.
+pub fn genesis_lived(world_seed: u64, world: &WorldGenesis) -> Population {
+    let mut pop = genesis_developed(world_seed, world);
+    pop.sampled_health = true;
+    pop.life_cache = RefCell::new(vec![None; pop.len()]);
+    pop.availability_cache = RefCell::new(vec![None; pop.len()]);
+    pop
+}
+
+/// Version 8: actual fixture dates and minutes feed weekly health/development.
+pub fn genesis_scheduled(world_seed: u64, world: &WorldGenesis) -> Population {
+    let mut pop = genesis_lived(world_seed, world);
+    pop.scheduled_load = true;
+    pop.load_world_seed = world_seed;
+    pop.observed_loads.heads = vec![Vec::new(); pop.len()];
+    pop
+}
+
+/// V9 explicit Gregorian season frames. Legacy factories keep their frozen clocks.
+pub fn genesis_dated(seed: u64, world: &WorldGenesis, base_year: u32) -> Population {
+    let mut pop = genesis_scheduled(seed, world);
+    let c = goat_core::chronology::Chronology::new(base_year);
+    pop.chronology = Some(c);
+    pop.entry_days = vec![0; pop.len()];
+    pop.entry_cycles = vec![1; pop.len()];
+    let limits: Vec<u32> = (0..=RETIRE_AGE_YEARS)
+        .map(|age| c.frame(1 + RETIRE_AGE_YEARS - age).preparation_start)
+        .collect();
+    pop.retirement_days = pop
+        .birth_age_weeks
+        .iter()
+        .map(|age| limits[(age / 52).min(RETIRE_AGE_YEARS) as usize])
+        .collect();
     pop
 }
 
@@ -216,19 +308,901 @@ fn position_from_u8(p: u8) -> PrimaryPosition {
 }
 
 impl Population {
+    /// Whether new opportunity/development rules should resolve this population.
+    pub fn uses_shared_model(&self) -> bool {
+        !self.shared_facilities.is_empty()
+    }
+
+    pub fn uses_dated_exposure(&self) -> bool {
+        self.dated_exposure
+    }
+
+    /// Only changes at/after entry and in chronological order are accepted.
+    /// All caches for this player are invalidated on revision, including same-date reads.
+    pub fn record_exposure(&mut self, idx: usize, exposure: crate::exposure::NpcExposure) -> bool {
+        if !self.dated_exposure
+            || idx >= self.len()
+            || !exposure.valid()
+            || exposure.start_week < self.intake_week[idx]
+        {
+            return false;
+        }
+        let history = self.exposures.history(idx);
+        if history
+            .last()
+            .is_some_and(|e| e.start_week > exposure.start_week)
+        {
+            return false;
+        }
+        let mut previous = history.last().copied().unwrap_or_else(|| {
+            crate::exposure::NpcExposure::balanced(
+                self.intake_week[idx],
+                self.shared_facilities[idx],
+            )
+        });
+        previous.start_week = exposure.start_week;
+        if previous == exposure {
+            return true;
+        }
+        self.exposures.push(idx, exposure);
+        // A dated intervention cannot change any completed week before its start.
+        let keep_prefix = exposure.start_week > self.intake_week[idx]
+            && self.shared_cache.get_mut()[idx]
+                .is_some_and(|(date, _, _)| date <= exposure.start_week);
+        if !keep_prefix {
+            self.shared_cache.get_mut()[idx] = None;
+            if self.sampled_health {
+                self.life_cache.get_mut()[idx] = None;
+            }
+        }
+        if self.sampled_health {
+            let keep_availability = self.availability_cache.get_mut()[idx]
+                .is_some_and(|(date, _, _)| date <= exposure.start_week);
+            if !keep_availability {
+                self.availability_cache.get_mut()[idx] = None;
+            }
+        }
+        true
+    }
+
+    pub fn exposure_at(&self, idx: usize, week: u32) -> crate::exposure::NpcExposure {
+        self.exposures
+            .history(idx)
+            .into_iter()
+            .rev()
+            .find(|e| e.start_week <= week)
+            .unwrap_or_else(|| {
+                crate::exposure::NpcExposure::balanced(
+                    self.intake_week[idx],
+                    self.shared_facilities[idx],
+                )
+            })
+    }
+
+    /// Accumulated individual energy at the completed weekly boundary.
+    pub fn energy_at(&self, idx: usize, week: u32) -> Fixed {
+        if let Some((date, health)) = self.life_cache.borrow()[idx] {
+            if date == week {
+                return health.energy;
+            }
+        }
+        self.shared_view(idx, week).energy
+    }
+
+    pub fn expected_health_at(
+        &self,
+        idx: usize,
+        week: u32,
+    ) -> Option<crate::exposure::ExpectedHealth> {
+        if !self.dated_exposure || idx >= self.len() || week < self.intake_week[idx] {
+            return None;
+        }
+        let view = self.shared_view(idx, week);
+        let mut e = self.exposure_at(idx, week);
+        if self.sampled_health {
+            e.energy = view.energy;
+        }
+        Some(crate::exposure::expected_health(
+            e,
+            view.age_weeks / 52,
+            view.durability_x10,
+        ))
+    }
+
+    /// Called by deterministic replay after a season. Appearance totals are only a
+    /// workload proxy: no fabricated per-match energy or injury history.
+    pub(crate) fn record_season_workload(
+        &mut self,
+        idx: usize,
+        week: u32,
+        apps: u32,
+        facilities: Fixed,
+    ) {
+        if !self.dated_exposure {
+            return;
+        }
+        let mut e = self.exposure_at(idx, week);
+        e.start_week = week;
+        e.workload_apps = apps.min(u16::MAX as u32) as u16;
+        // First calibration assumption: a regular starter has 75 energy, fringe ~86.
+        e.energy = Fixed::from_int((90 - apps.min(60) as i32 / 2).max(55));
+        e.facilities = facilities;
+        self.record_exposure(idx, e);
+    }
+
+    /// Sparse intervention history. Before the first entry, balanced intake conditions apply.
+    pub fn exposure_history(&self, idx: usize) -> Vec<crate::exposure::NpcExposure> {
+        if !self.dated_exposure || idx >= self.len() {
+            return Vec::new();
+        }
+        self.exposures.history(idx)
+    }
+
+    pub fn exposure_segment_count(&self) -> usize {
+        self.exposures.len()
+    }
+
+    /// Shared injury risk and expected recovery duration, recalculated at each age band.
+    /// No seeded individual injury episodes are claimed for background NPCs.
+    fn exposure_plan(
+        e: crate::exposure::NpcExposure,
+        age: u32,
+        durability: u8,
+    ) -> goat_core::development::DevelopmentPlan {
+        use goat_core::{tuning::*, week::Intensity};
+        let intensity = match e.intensity {
+            0 => Intensity::Low,
+            2 => Intensity::High,
+            _ => Intensity::Medium,
+        };
+        let intensity = if e.energy < ENERGY_AUTO_DOWNGRADE {
+            Intensity::Low
+        } else {
+            intensity
+        };
+        let healthy = crate::exposure::expected_health(e, age, durability).healthy_share;
+        goat_core::development::DevelopmentPlan {
+            intensity: match intensity {
+                Intensity::Low => GROWTH_MULT_LOW,
+                Intensity::High => GROWTH_MULT_HIGH,
+                _ => GROWTH_MULT_MED,
+            },
+            energy: goat_core::week::energy_growth_factor(e.energy),
+            facilities: e.facilities,
+            focus_share: e.focus_share,
+            healthy_share: healthy,
+            ceiling: match e.intensity {
+                0 => INTENSITY_CEILING_LOW,
+                2 => INTENSITY_CEILING_HIGH,
+                _ => INTENSITY_CEILING_MED,
+            } * match e.lifestyle {
+                0 => LIFESTYLE_CEILING_PRO,
+                2 => LIFESTYLE_CEILING_FLASHY,
+                _ => LIFESTYLE_CEILING_BALANCED,
+            },
+            // PC skips all development while injured, including age decline.
+            decline: healthy
+                * match e.lifestyle {
+                    0 => DECLINE_LIFESTYLE_PRO,
+                    2 => DECLINE_LIFESTYLE_FLASHY,
+                    _ => DECLINE_LIFESTYLE_BALANCED,
+                },
+        }
+    }
+
+    pub fn chronology(&self) -> Option<goat_core::chronology::Chronology> {
+        self.chronology
+    }
+    pub(crate) fn season_end_week(&self, season: u32) -> u32 {
+        self.chronology
+            .map_or(season * 52, |c| c.frame(season).next_preparation_start / 7)
+    }
+    fn entry_day(&self, idx: usize) -> u32 {
+        if self.chronology.is_some() {
+            self.entry_days[idx]
+        } else {
+            self.intake_week[idx] * 7
+        }
+    }
+    fn retirement_week(&self, idx: usize) -> u32 {
+        if self.chronology.is_some() {
+            self.retirement_days[idx].div_ceil(7)
+        } else {
+            self.intake_week[idx]
+                + (RETIRE_AGE_YEARS * 52).saturating_sub(self.birth_age_weeks[idx])
+        }
+    }
+    fn retirement_day(&self, idx: usize) -> u32 {
+        if self.chronology.is_some() {
+            self.retirement_days[idx]
+        } else {
+            self.retirement_week(idx) * 7
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn life_tick(
+        &self,
+        idx: usize,
+        date: u32,
+        durability: u8,
+        e: crate::exposure::NpcExposure,
+        health: &mut crate::npc_life::NpcHealthState,
+        attrs: Option<(&mut [Fixed; NUM_ATTRS], &[Fixed; NUM_ATTRS])>,
+        doses: &[crate::workload::MatchDose],
+    ) -> crate::npc_life::NpcTrainingWeek {
+        if self.chronology.is_some() {
+            crate::npc_life::tick_dated(
+                self.seed[idx],
+                date,
+                self.age_years_at(idx, date),
+                self.position[idx],
+                durability,
+                e,
+                health,
+                attrs,
+                doses,
+                (self.entry_day(idx), self.retirement_day(idx)),
+            )
+        } else {
+            crate::npc_life::tick_scheduled(
+                self.seed[idx],
+                date,
+                self.age_years_at(idx, date),
+                self.position[idx],
+                durability,
+                e,
+                health,
+                attrs,
+                doses,
+            )
+        }
+    }
+    fn ensure_calendar_week(&self, week: u32) {
+        if (week + 1) * 7 < self.calendar_through_day.get() {
+            return;
+        }
+        let c = self.chronology.unwrap();
+        let needed = c.planning_season((week + 1) * 7);
+        if self.fixture_seasons.get() < needed {
+            let mut grid = self.dated_fixtures.borrow_mut();
+            for season in self.fixture_seasons.get() + 1..=needed {
+                grid.resize_with(
+                    c.frame(season).next_preparation_start.div_ceil(7) as usize + 1,
+                    Vec::new,
+                );
+                for round in 0..crate::fixtures::ROUNDS_PER_SEASON {
+                    let day = crate::calendar::dated_fixture_day(c, season, round);
+                    let w = crate::calendar::round_to_week(round);
+                    let slot = round - crate::calendar::week_to_rounds(w).start;
+                    let fixture_id = crate::workload::league_fixture_id(
+                        self.load_world_seed,
+                        season,
+                        round,
+                        slot,
+                    );
+                    self.fixture_days
+                        .borrow_mut()
+                        .entry(fixture_id)
+                        .or_insert(day);
+                    grid[(day / 7) as usize].push(crate::workload::MatchDose {
+                        competition_id: goat_core::calendar_loop::LEAGUE_COMPETITION_ID,
+                        fixture_id: crate::workload::league_fixture_id(
+                            self.load_world_seed,
+                            season,
+                            round,
+                            slot,
+                        ),
+                        epoch_day: day,
+                        minutes: 0,
+                        observed: false,
+                    });
+                }
+            }
+            self.fixture_seasons.set(needed);
+            self.calendar_through_day
+                .set(c.frame(needed).next_preparation_start);
+            let mut cycles = self.week_cycles.borrow_mut();
+            for week in cycles.len()..grid.len() {
+                cycles.push(c.planning_season(week as u32 * 7));
+            }
+        }
+    }
+    fn doses(
+        &self,
+        schedule: &crate::workload::Schedule,
+        idx: usize,
+        week: u32,
+        e: crate::exposure::NpcExposure,
+    ) -> Vec<crate::workload::MatchDose> {
+        let Some(_) = self.chronology else {
+            return schedule.week(self.seed[idx], self.load_world_seed, week, e);
+        };
+        self.ensure_calendar_week(week);
+        if self.dated_rosters {
+            let mut plan = Vec::new();
+            let mut clubs = std::iter::once(self.original_clubs[idx])
+                .chain(self.club_history(idx).iter().map(|&(_, club)| club))
+                .collect::<Vec<_>>();
+            clubs.sort_unstable();
+            clubs.dedup();
+            for club in clubs {
+                if let Some(fixtures) = self.registration_fixtures.get(club as usize) {
+                    let start = fixtures.partition_point(|d| d.epoch_day < week * 7);
+                    let end = fixtures.partition_point(|d| d.epoch_day < (week + 1) * 7);
+                    plan.extend(
+                        fixtures[start..end]
+                            .iter()
+                            .filter(|d| self.club_at(idx, d.epoch_day) == Some(club))
+                            .copied(),
+                    );
+                }
+            }
+            plan.sort_by_key(|d| (d.epoch_day, d.fixture_id));
+            return schedule.week_with_plan(self.seed[idx], week, e, &plan);
+        }
+        if self
+            .fixture_overrides
+            .range((idx, 0)..=(idx, u64::MAX))
+            .next()
+            .is_none()
+        {
+            return schedule.week_with_plan(
+                self.seed[idx],
+                week,
+                e,
+                &self.dated_fixtures.borrow()[week as usize],
+            );
+        }
+        let mut plan = self.dated_fixtures.borrow()[week as usize]
+            .iter()
+            .filter(|dose| !self.fixture_overrides.contains_key(&(idx, dose.fixture_id)))
+            .copied()
+            .collect::<Vec<_>>();
+        for (&(_, id), &day) in self.fixture_overrides.range((idx, 0)..=(idx, u64::MAX)) {
+            if day / 7 == week {
+                plan.push(crate::workload::MatchDose {
+                    competition_id: 1,
+                    fixture_id: id,
+                    epoch_day: day,
+                    minutes: 0,
+                    observed: false,
+                });
+            }
+        }
+        schedule.week_with_plan(self.seed[idx], week, e, &plan)
+    }
+    fn reset_calendar_apps(&self, week: u32, health: &mut crate::npc_life::NpcHealthState) {
+        if self.chronology.is_some() {
+            let cycles = self.week_cycles.borrow();
+            if week == 0 || cycles[week as usize] != cycles[(week - 1) as usize] {
+                health.season_apps = 0;
+            }
+        }
+    }
+    pub fn uses_scheduled_load(&self) -> bool {
+        self.scheduled_load
+    }
+
+    pub fn observed_match_loads(&self, idx: usize) -> Vec<goat_core::history::NpcMatchLoad> {
+        if !self.scheduled_load || idx >= self.len() {
+            return Vec::new();
+        }
+        self.observed_loads.history(idx)
+    }
+
+    pub fn record_match_load(&mut self, load: goat_core::history::NpcMatchLoad) -> bool {
+        let idx = load.pop_idx as usize;
+        if self.chronology.is_some_and(|c| {
+            load.competition_id == goat_core::calendar_loop::LEAGUE_COMPETITION_ID
+                && c.active_season(load.epoch_day).is_none()
+        }) {
+            return false;
+        }
+        if !self.scheduled_load
+            || idx >= self.len()
+            || load.minutes > 120
+            || load.competition_id == 0
+            || load.epoch_day < self.entry_day(idx)
+        {
+            return false;
+        }
+        if let Some(old) = self.observed_loads.find(idx, load.fixture_id) {
+            return old == load;
+        }
+        // Look up the original date without rescanning every historical fixture.
+        let affected_week = self.chronology.map(|_| {
+            self.ensure_calendar_week(load.epoch_day / 7);
+            self.fixture_days
+                .borrow()
+                .get(&load.fixture_id)
+                .copied()
+                .unwrap_or(load.epoch_day)
+                .min(load.epoch_day)
+                / 7
+        });
+        self.observed_loads.push(load);
+        if !affected_week.is_some_and(|week| {
+            self.shared_cache.get_mut()[idx].is_some_and(|(date, _, _)| date <= week)
+        }) {
+            self.shared_cache.get_mut()[idx] = None;
+            self.life_cache.get_mut()[idx] = None;
+        }
+        if !affected_week.is_some_and(|week| {
+            self.availability_cache.get_mut()[idx].is_some_and(|(date, _, _)| date <= week)
+        }) {
+            self.availability_cache.get_mut()[idx] = None;
+        }
+        true
+    }
+
+    pub fn fixture_minutes_for_week(
+        &self,
+        idx: usize,
+        week: u32,
+    ) -> Vec<crate::workload::MatchDose> {
+        if !self.scheduled_load || idx >= self.len() || week < self.intake_week[idx] {
+            return Vec::new();
+        }
+        self.doses(
+            &crate::workload::Schedule::new(self.observed_match_loads(idx)),
+            idx,
+            week,
+            self.exposure_at(idx, week),
+        )
+    }
+
+    pub fn uses_individual_health(&self) -> bool {
+        self.sampled_health
+    }
+
+    fn lived_view(&self, idx: usize, week: u32, mut view: PlayerView) -> PlayerView {
+        use crate::npc_life::{tick, NpcHealthState};
+        use goat_core::attrs::ATTR_ARCHETYPES;
+        let mut start = self.intake_week[idx];
+        let mut health = NpcHealthState {
+            energy: self.exposure_at(idx, start).energy,
+            injury_weeks: 0,
+            last_return_week: None,
+            available_mask: 0,
+            elapsed_weeks: 0,
+            last_match_day: None,
+            season_apps: 0,
+        };
+        let cached = self.shared_cache.borrow()[idx];
+        let cached_health = self.life_cache.borrow()[idx];
+        if let (Some((date, attrs, _)), Some((health_date, state))) = (cached, cached_health) {
+            if date <= week && date == health_date {
+                view.current = attrs;
+                start = date;
+                health = state;
+            }
+        }
+        if start == self.intake_week[idx]
+            && !cached.is_some_and(|(date, _, _)| {
+                date == start && date <= week && cached_health.is_some_and(|(h, _)| h == date)
+            })
+        {
+            // No fabricated pre-genesis medical history; pre-entry attributes keep the
+            // earlier expected projection. Individual simulation starts at world entry.
+            let e = crate::exposure::NpcExposure::balanced(
+                self.intake_week[idx],
+                self.shared_facilities[idx],
+            );
+            let mut age = 16 * 52;
+            while age < self.birth_age_weeks[idx] {
+                let end = self.birth_age_weeks[idx].min((age / 52 + 1) * 52);
+                let plan = Self::exposure_plan(e, age / 52, view.durability_x10);
+                for (a, kind) in ATTR_ARCHETYPES.iter().enumerate() {
+                    view.current[a] = goat_core::development::project_attribute_interval(
+                        view.current[a],
+                        view.potential[a],
+                        *kind,
+                        age,
+                        end,
+                        plan,
+                    );
+                }
+                age = end;
+            }
+        }
+        let schedule = crate::workload::Schedule::new(self.observed_match_loads(idx));
+        let changes = self.exposure_history(idx);
+        let mut e = self.exposure_at(idx, start);
+        let mut next = changes.partition_point(|e| e.start_week <= start);
+        let end = week.min(self.retirement_week(idx));
+        for date in start..end {
+            while next < changes.len() && changes[next].start_week <= date {
+                e = changes[next];
+                next += 1;
+            }
+            if self.scheduled_load {
+                let doses = self.doses(&schedule, idx, date, e);
+                self.reset_calendar_apps(date, &mut health);
+                self.life_tick(
+                    idx,
+                    date,
+                    view.durability_x10,
+                    e,
+                    &mut health,
+                    Some((&mut view.current, &view.potential)),
+                    &doses,
+                );
+            } else {
+                tick(
+                    self.seed[idx],
+                    date,
+                    self.age_years_at(idx, date),
+                    self.position[idx],
+                    view.durability_x10,
+                    e,
+                    &mut health,
+                    Some((&mut view.current, &view.potential)),
+                );
+            }
+        }
+        view.age_weeks = self.chronology.map_or(
+            self.birth_age_weeks[idx] + week.saturating_sub(self.intake_week[idx]),
+            |c| {
+                c.display_age_weeks(
+                    self.birth_age_weeks[idx] / 52,
+                    self.entry_day(idx),
+                    week * 7,
+                )
+            },
+        );
+        view.energy = health.energy;
+        view.injury_weeks = health.injury_weeks;
+        self.shared_cache.borrow_mut()[idx] = Some((
+            week,
+            view.current,
+            goat_core::derive::ovr(&view.current, view.primary_position)
+                .to_int()
+                .clamp(1, 99) as u8,
+        ));
+        self.life_cache.borrow_mut()[idx] = Some((week, health));
+        view
+    }
+
+    /// Factual simulation records, replayed on contact rather than stored per NPC.
+    pub fn training_history(
+        &self,
+        idx: usize,
+        from: u32,
+        to: u32,
+    ) -> Vec<crate::npc_life::NpcTrainingWeek> {
+        if !self.sampled_health || idx >= self.len() || from >= to {
+            return Vec::new();
+        }
+        let choices = CreationChoices {
+            name: String::new(),
+            primary_role: None,
+            primary_position: position_from_u8(self.position[idx]),
+            nationality: String::new(),
+            club: String::new(),
+        };
+        let view = generate_player_biased_with_ceiling(
+            self.seed[idx],
+            &choices,
+            None,
+            Some(self.potential_ovr[idx]),
+        );
+        let start = self.intake_week[idx];
+        let mut health = crate::npc_life::NpcHealthState {
+            energy: self.exposure_at(idx, start).energy,
+            injury_weeks: 0,
+            last_return_week: None,
+            available_mask: 0,
+            elapsed_weeks: 0,
+            last_match_day: None,
+            season_apps: 0,
+        };
+        let schedule = crate::workload::Schedule::new(self.observed_match_loads(idx));
+        let changes = self.exposure_history(idx);
+        let mut e = self.exposure_at(idx, start);
+        let mut next = changes.partition_point(|e| e.start_week <= start);
+        let end = to.min(self.retirement_week(idx));
+        let mut out = Vec::new();
+        for date in start..end {
+            while next < changes.len() && changes[next].start_week <= date {
+                e = changes[next];
+                next += 1;
+            }
+            let record = if self.scheduled_load {
+                let doses = self.doses(&schedule, idx, date, e);
+                self.reset_calendar_apps(date, &mut health);
+                self.life_tick(idx, date, view.durability_x10, e, &mut health, None, &doses)
+            } else {
+                crate::npc_life::tick(
+                    self.seed[idx],
+                    date,
+                    self.age_years_at(idx, date),
+                    self.position[idx],
+                    view.durability_x10,
+                    e,
+                    &mut health,
+                    None,
+                )
+            };
+            if date >= from {
+                out.push(record);
+            }
+        }
+        out
+    }
+
+    pub fn injury_history(
+        &self,
+        idx: usize,
+        through: u32,
+    ) -> Vec<crate::npc_life::NpcInjuryEpisode> {
+        let records = self.training_history(
+            idx,
+            self.intake_week.get(idx).copied().unwrap_or(0),
+            through,
+        );
+        let mut episodes: Vec<crate::npc_life::NpcInjuryEpisode> = Vec::new();
+        for record in records {
+            if record.injury_before > 0 && record.injury_after == 0 {
+                if let Some(episode) = episodes.last_mut() {
+                    episode.recovered_week = Some(record.week + 1);
+                }
+            }
+            if record.new_injury {
+                episodes.push(crate::npc_life::NpcInjuryEpisode {
+                    onset_week: record.week + u32::from(self.chronology.is_some()),
+                    expected_recovery_week: record.week + 1 + record.injury_after,
+                    recovered_week: None,
+                    duration_weeks: record.injury_after,
+                });
+            }
+        }
+        episodes
+    }
+
+    /// History-derived readout for a player of interest, not a squad-selection hot path.
+    pub fn medical_status(
+        &self,
+        idx: usize,
+        week: u32,
+    ) -> Option<goat_core::medical::MedicalStatus> {
+        if idx >= self.len() || !self.sampled_health {
+            return None;
+        }
+        if week < self.intake_week[idx] || week > self.retirement_week(idx) {
+            return None;
+        }
+        let view = self.shared_view(idx, week);
+        let returned =
+            self.life_cache.borrow()[idx].and_then(|(_, health)| health.last_return_week);
+        Some(goat_core::medical::MedicalStatus::at_week(
+            week,
+            view.energy,
+            view.injury_weeks,
+            returned,
+        ))
+    }
+
+    pub fn match_energy(&self, idx: usize, day: u32) -> u8 {
+        let mut energy = self.energy_at(idx, day / 7).to_int();
+        let doses = self.fixture_minutes_for_week(idx, day / 7);
+        for date in day / 7 * 7..day {
+            let minutes: u32 = doses
+                .iter()
+                .filter(|d| d.epoch_day == date)
+                .map(|d| d.minutes as u32)
+                .sum();
+            energy = if minutes > 0 {
+                (energy - (minutes * 20 / 90) as i32).max(0)
+            } else {
+                (energy + 6).min(100)
+            };
+        }
+        energy.clamp(0, 100) as u8
+    }
+
+    pub fn goalkeeper_skill(&self, idx: usize, week: u32) -> u8 {
+        use goat_core::attrs::AttrId::*;
+        let view = self.shared_view(idx, week);
+        let weighted = view.current[Reactions as usize] * Fixed::raw(500)
+            + view.current[Agility as usize] * Fixed::raw(200)
+            + view.current[Jumping as usize] * Fixed::raw(150)
+            + view.current[Composure as usize] * Fixed::raw(150);
+        weighted.to_int().clamp(1, 99) as u8
+    }
+
+    pub(crate) fn appearance_quota(&self, idx: usize, week: u32, quota: u32) -> u32 {
+        if !self.sampled_health {
+            return quota;
+        }
+        if let Some((date, healthy, total)) =
+            self.availability_cache.borrow()[idx].filter(|_| !self.scheduled_load)
+        {
+            if date == week {
+                return quota * healthy / total.max(1);
+            }
+        }
+        let same_date = self.life_cache.borrow()[idx].is_some_and(|(date, _)| date == week);
+        if !same_date {
+            self.shared_view(idx, week);
+        }
+        let (_, health) = self.life_cache.borrow()[idx].unwrap();
+        if self.scheduled_load {
+            if let Some(c) = self.chronology {
+                let season = c.planning_season((week * 7).saturating_sub(1));
+                let end = c.frame(season).next_preparation_start;
+                if week == end / 7 && !end.is_multiple_of(7) {
+                    let doses = self.fixture_minutes_for_week(idx, week);
+                    let tail = doses
+                        .iter()
+                        .filter(|d| {
+                            d.epoch_day < end
+                                && d.minutes > 0
+                                && d.competition_id
+                                    == goat_core::calendar_loop::LEAGUE_COMPETITION_ID
+                                && (d.observed || health.injury_weeks == 0)
+                        })
+                        .count() as u32;
+                    return health.season_apps + tail;
+                }
+            }
+            return health.season_apps;
+        }
+        let total = health.elapsed_weeks.min(52);
+        let healthy = health.available_mask.count_ones();
+        self.availability_cache.borrow_mut()[idx] = Some((week, healthy, total));
+        quota * healthy / total.max(1)
+    }
+
+    pub fn is_available(&self, idx: usize, week: u32) -> bool {
+        if self.is_retired(idx, week) || week < self.intake_week[idx] {
+            return false;
+        }
+        if !self.sampled_health {
+            return true;
+        }
+        if let Some((date, health)) = self.life_cache.borrow()[idx] {
+            if date == week {
+                return health.injury_weeks == 0;
+            }
+        }
+        self.shared_view(idx, week).injury_weeks == 0
+    }
+
+    pub(crate) fn shared_view(&self, idx: usize, elapsed_weeks: u32) -> PlayerView {
+        use goat_core::attrs::ATTR_ARCHETYPES;
+        use goat_core::development::{project_attribute, DevelopmentPlan};
+        use goat_core::tuning::INTENSITY_CEILING_MED;
+        let choices = CreationChoices {
+            name: String::new(),
+            primary_role: None,
+            primary_position: position_from_u8(self.position[idx]),
+            nationality: String::new(),
+            club: String::new(),
+        };
+        // Innate attributes derive from identity, never today's club philosophy.
+        let mut view = generate_player_biased_with_ceiling(
+            self.seed[idx],
+            &choices,
+            None,
+            Some(self.potential_ovr[idx]),
+        );
+        let age = self.birth_age_weeks[idx] + elapsed_weeks.saturating_sub(self.intake_week[idx]);
+        if self.sampled_health {
+            return self.lived_view(idx, elapsed_weeks, view);
+        }
+        if self.dated_exposure {
+            view.energy = self.exposure_at(idx, elapsed_weeks).energy;
+        }
+        let mut projected_from_age = 16 * 52;
+        if let Some((week, attrs, _)) = &self.shared_cache.borrow()[idx] {
+            if self.dated_exposure && *week < elapsed_weeks {
+                view.current = *attrs;
+                projected_from_age =
+                    self.birth_age_weeks[idx] + week.saturating_sub(self.intake_week[idx]);
+            }
+            if *week == elapsed_weeks {
+                view.current = *attrs;
+                view.age_weeks = age;
+                return view;
+            }
+        }
+        let plan = DevelopmentPlan {
+            intensity: Fixed::ONE,
+            energy: Fixed::raw(900),
+            facilities: self.shared_facilities[idx],
+            focus_share: Fixed::raw(700),
+            healthy_share: Fixed::raw(900),
+            ceiling: INTENSITY_CEILING_MED,
+            decline: Fixed::ONE,
+        };
+        if self.dated_exposure {
+            use crate::exposure::NpcExposure;
+            use goat_core::development::project_attribute_interval;
+            let mut inputs = vec![(
+                16 * 52,
+                NpcExposure::balanced(self.intake_week[idx], self.shared_facilities[idx]),
+            )];
+            inputs.extend(
+                self.exposures
+                    .history(idx)
+                    .into_iter()
+                    .filter(|e| e.start_week <= elapsed_weeks)
+                    .map(|e| {
+                        (
+                            self.birth_age_weeks[idx] + e.start_week - self.intake_week[idx],
+                            e,
+                        )
+                    }),
+            );
+            for segment in 0..inputs.len() {
+                let (mut start, exposure) = inputs[segment];
+                let end = inputs
+                    .get(segment + 1)
+                    .map_or(age, |(start, _)| *start)
+                    .min(age);
+                start = start.max(projected_from_age);
+                while start < end {
+                    let band_end = end.min((start / 52 + 1) * 52);
+                    let plan = Self::exposure_plan(exposure, start / 52, view.durability_x10);
+                    for (a, archetype) in ATTR_ARCHETYPES.iter().enumerate() {
+                        view.current[a] = project_attribute_interval(
+                            view.current[a],
+                            view.potential[a],
+                            *archetype,
+                            start,
+                            band_end,
+                            plan,
+                        );
+                    }
+                    start = band_end;
+                }
+            }
+        } else {
+            for (a, archetype) in ATTR_ARCHETYPES.iter().enumerate() {
+                view.current[a] =
+                    project_attribute(view.current[a], view.potential[a], *archetype, age, plan);
+            }
+        }
+        view.age_weeks = age;
+        self.shared_cache.borrow_mut()[idx] = Some((
+            elapsed_weeks,
+            view.current,
+            goat_core::derive::ovr(&view.current, view.primary_position)
+                .to_int()
+                .clamp(1, 99) as u8,
+        ));
+        view
+    }
     /// Age in years of background player `idx` at `elapsed_weeks` after genesis.
     ///
     /// `pub(crate)`, not private: Round 5 Slice 3-4's `scouting` module (a sibling in this
     /// crate) reads this directly for its cheap SoA target-search scan.
     pub(crate) fn age_years_at(&self, idx: usize, elapsed_weeks: u32) -> u32 {
-        let weeks_since_intake = elapsed_weeks.saturating_sub(self.intake_week[idx]);
-        (self.birth_age_weeks[idx] + weeks_since_intake) / 52
+        if self.chronology.is_some() {
+            self.ensure_calendar_week(elapsed_weeks);
+            self.birth_age_weeks[idx] / 52
+                + self.week_cycles.borrow()[elapsed_weeks as usize]
+                    .saturating_sub(self.entry_cycles[idx])
+        } else {
+            (self.birth_age_weeks[idx] + elapsed_weeks.saturating_sub(self.intake_week[idx])) / 52
+        }
     }
 
     /// Cheap O(1) current OVR of a background player at a date (epoch weeks since genesis),
     /// derived on demand from `(potential, age)`. Never exceeds the stored potential
     /// (§2.4). Used for outer-world ranking without realising the full player.
     pub fn current_ovr(&self, idx: usize, elapsed_weeks: u32) -> u8 {
+        if self.uses_shared_model() {
+            if let Some((week, _, ovr)) = &self.shared_cache.borrow()[idx] {
+                if *week == elapsed_weeks {
+                    return *ovr;
+                }
+            }
+            let view = self.shared_view(idx, elapsed_weeks);
+            return goat_core::derive::ovr(&view.current, view.primary_position)
+                .to_int()
+                .clamp(1, 99) as u8;
+        }
         let frac = development_fraction(self.age_years_at(idx, elapsed_weeks));
         let cur = (Fixed::from_int(self.potential_ovr[idx] as i32) * frac).to_int();
         cur.clamp(0, self.potential_ovr[idx] as i32) as u8
@@ -288,6 +1262,11 @@ impl Population {
         if self.is_retired(idx, elapsed_weeks) {
             return None;
         }
+        if self.uses_shared_model() {
+            let mut view = self.shared_view(idx, elapsed_weeks);
+            view.name = name.into();
+            return Some(view);
+        }
         let club = &world.clubs[self.club[idx] as usize];
         let choices = CreationChoices {
             name: name.into(),
@@ -325,7 +1304,7 @@ impl Population {
     /// Deterministic — ties broken by population index (insertion order).
     pub fn lineup_indices(&self, club_id: usize, elapsed_weeks: u32, count: usize) -> Vec<usize> {
         let mut squad: Vec<usize> = (0..self.len())
-            .filter(|&i| self.club[i] as usize == club_id && !self.is_retired(i, elapsed_weeks))
+            .filter(|&i| self.club[i] as usize == club_id && self.is_available(i, elapsed_weeks))
             .collect();
         squad.sort_by_key(|&i| std::cmp::Reverse(self.current_ovr(i, elapsed_weeks)));
         squad.truncate(count);
@@ -406,7 +1385,7 @@ impl Population {
                 .filter(|&i| {
                     self.club[i] as usize == club_id
                         && self.position[i] == pos as u8
-                        && !self.is_retired(i, elapsed_weeks)
+                        && self.is_available(i, elapsed_weeks)
                 })
                 .collect();
             group.sort_by_key(|&i| std::cmp::Reverse(self.npc_selection_score(i, elapsed_weeks)));
@@ -499,12 +1478,12 @@ impl Population {
         for i in 0..self.len() {
             if self.club[i] as usize != club_id
                 || self.position[i] != pc.position
-                || self.is_retired(i, elapsed_weeks)
+                || !self.is_available(i, elapsed_weeks)
             {
                 continue;
             }
             let mut rng = GoatRng::new(self.seed[i] ^ week_seed);
-            if rng.next_range_u32(0, NPC_UNAVAILABLE_DIV) == 0 {
+            if !self.sampled_health && rng.next_range_u32(0, NPC_UNAVAILABLE_DIV) == 0 {
                 continue; // knocked/suspended this week — ephemeral abstraction
             }
             let noise = rng.next_range_u32(0, 2 * NPC_FORM_NOISE) as i32 - NPC_FORM_NOISE as i32;
@@ -660,15 +1639,41 @@ pub fn apply_youth_intake(
     world_seed: u64,
     season: u32,
 ) -> u32 {
-    let elapsed_weeks = season * 52;
+    apply_youth_intake_at(
+        pop,
+        world,
+        world_seed,
+        season,
+        pop.season_end_week(season),
+        None,
+    )
+}
+
+/// Academy entry is dated July 1; identities retain stable seed/club/cohort indices.
+pub(crate) fn apply_youth_intake_at(
+    pop: &mut Population,
+    world: &WorldGenesis,
+    world_seed: u64,
+    season: u32,
+    elapsed_weeks: u32,
+    entry: Option<u32>,
+) -> u32 {
+    pop.fixture_date_binding = (0, Vec::new());
     let mut total_added = 0u32;
 
+    let mut active_counts = vec![0u32; world.clubs.len()];
+    let mut keepers = vec![0u32; world.clubs.len()];
+    for idx in 0..pop.len() {
+        if !pop.is_retired(idx, elapsed_weeks) {
+            let club = pop.club[idx] as usize;
+            active_counts[club] += 1;
+            keepers[club] += u32::from(pop.goalkeeper.get(idx).copied().unwrap_or(false));
+        }
+    }
     for club in &world.clubs {
         let target = club.squad_size as u32;
-        let ceiling = target + target / 5; // +20%
-        let active = (0..pop.len())
-            .filter(|&i| pop.club[i] as usize == club.id && !pop.is_retired(i, elapsed_weeks))
-            .count() as u32;
+        let ceiling = target + target / 5;
+        let active = active_counts[club.id];
         if active >= ceiling {
             continue;
         }
@@ -691,14 +1696,46 @@ pub fn apply_youth_intake(
             pop.club.push(club.id as u16);
             pop.nation.push(club.nation as u8);
             pop.position.push(position);
+            let keeper = keepers[club.id] < 2;
+            keepers[club.id] += u32::from(keeper);
+            pop.goalkeeper.push(keeper);
             pop.birth_age_weeks.push(INTAKE_AGE_YEARS * 52);
             pop.potential_ovr.push(potential_ovr);
             pop.intake_week.push(elapsed_weeks);
+            if let Some(c) = pop.chronology {
+                pop.entry_days
+                    .push(entry.unwrap_or(c.frame(season + 1).preparation_start));
+                pop.entry_cycles.push(season + 1);
+                pop.retirement_days.push(
+                    c.frame(season + 1 + RETIRE_AGE_YEARS - INTAKE_AGE_YEARS)
+                        .preparation_start,
+                );
+            }
             pop.career_goals.push(0);
             pop.career_apps.push(0);
             pop.career_titles.push(0);
             pop.form.push(50);
+            if pop.dated_rosters {
+                let day = entry.expect("dated intake requires entry day");
+                pop.original_clubs.push(club.id as u16);
+                pop.contract_ends
+                    .push(pop.initial_contract_end(pop.len() - 1, day));
+            }
             total_added += 1;
+            if pop.uses_shared_model() {
+                pop.shared_facilities.push(club.facilities_mult());
+                pop.shared_cache.get_mut().push(None);
+                if pop.dated_exposure {
+                    pop.exposures.heads.push(None);
+                    if pop.sampled_health {
+                        pop.life_cache.get_mut().push(None);
+                        pop.availability_cache.get_mut().push(None);
+                        if pop.scheduled_load {
+                            pop.observed_loads.heads.push(Vec::new());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -707,8 +1744,277 @@ pub fn apply_youth_intake(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fixture_loads_use_calendar_rescheduling_and_cold_replay() {
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_scheduled(42, &world);
+        let idx = (0..pop.len())
+            .find(|&i| pop.training_history(i, 7, 8)[0].minutes_played > 0)
+            .unwrap();
+        assert!(pop.fixture_minutes_for_week(idx, 0).is_empty());
+        assert_eq!(pop.fixture_minutes_for_week(idx, 8).len(), 2);
+        assert!(pop.fixture_minutes_for_week(idx, 11).is_empty());
+        let fixture = pop.fixture_minutes_for_week(idx, 7)[0];
+        let past = pop.training_history(idx, 0, 7);
+        let load = goat_core::history::NpcMatchLoad {
+            competition_id: 1,
+            pop_idx: idx as u32,
+            fixture_id: fixture.fixture_id,
+            epoch_day: fixture.epoch_day + 28,
+            minutes: 30,
+        };
+        assert!(pop.record_match_load(load));
+        assert!(pop.record_match_load(load));
+        assert!(!pop.record_match_load(goat_core::history::NpcMatchLoad {
+            minutes: 90,
+            ..load
+        }));
+        assert!(pop.fixture_minutes_for_week(idx, 7).is_empty());
+        let moved = pop.fixture_minutes_for_week(idx, 11);
+        assert_eq!(moved.len(), 1);
+        assert!(moved[0].observed);
+        assert_eq!(moved[0].minutes, 30);
+        assert_eq!(pop.training_history(idx, 0, 7), past);
+        for week in [12, 52, 53, 104] {
+            let warm = pop.shared_view(idx, week);
+            let mut cold = pop.clone();
+            cold.shared_cache.get_mut().fill(None);
+            cold.life_cache.get_mut().fill(None);
+            let reference = cold.shared_view(idx, week);
+            assert_eq!(warm.current, reference.current);
+            assert_eq!(warm.energy, reference.energy);
+            assert_eq!(warm.injury_weeks, reference.injury_weeks);
+        }
+        let apps: u32 = pop
+            .training_history(idx, 0, 52)
+            .iter()
+            .map(|w| w.league_match_count as u32)
+            .sum();
+        assert_eq!(pop.appearance_quota(idx, 52, 30), apps);
+    }
+
+    #[test]
+    fn individual_history_replay_cache_and_availability_agree() {
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_lived(42, &world);
+        let idx = (0..pop.len())
+            .find(|&i| pop.birth_age_weeks[i] == 16 * 52)
+            .unwrap();
+        let original = pop.shared_view(idx, 104);
+        let episodes = pop.injury_history(idx, 104);
+        assert!(!episodes.is_empty());
+        assert_eq!(pop.injury_history(idx, 104), episodes);
+        let records = pop.training_history(idx, 0, 104);
+        assert_eq!(records.len(), 104);
+        assert_eq!(records.last().unwrap().energy_after, original.energy);
+        assert_eq!(records.last().unwrap().injury_after, original.injury_weeks);
+        for episode in &episodes {
+            let w = &records[episode.onset_week as usize];
+            assert!(w.new_injury);
+            assert_eq!(w.focus_mask, 0);
+            assert!(!pop.is_available(idx, episode.onset_week + 1));
+            if let Some(day) = episode.recovered_week {
+                assert!(pop.is_available(idx, day));
+            }
+        }
+        for date in [0, 52, 53, 104, 156, 500] {
+            let hot = pop.shared_view(idx, date);
+            let mut cold = pop.clone();
+            cold.shared_cache.get_mut().fill(None);
+            cold.life_cache.get_mut().fill(None);
+            let reference = cold.shared_view(idx, date);
+            assert_eq!(hot.current, reference.current);
+            assert_eq!(hot.energy, reference.energy);
+            assert_eq!(hot.injury_weeks, reference.injury_weeks);
+            let weeks = pop.training_history(idx, date.saturating_sub(52), date);
+            let healthy = weeks
+                .iter()
+                .filter(|w| w.injury_before == 0 && w.injury_after == 0)
+                .count() as u32;
+            assert_eq!(
+                pop.appearance_quota(idx, date, 30),
+                30 * healthy / (weeks.len() as u32).max(1)
+            );
+        }
+        let old_past = pop.training_history(idx, 0, 104);
+        pop.record_exposure(
+            idx,
+            crate::exposure::NpcExposure {
+                workload_apps: 30,
+                ..crate::exposure::NpcExposure::balanced(104, Fixed::raw(1600))
+            },
+        );
+        assert_eq!(old_past, pop.training_history(idx, 0, 104));
+        assert_eq!(pop.shared_view(idx, 104).current, original.current);
+        assert_eq!(pop.shared_view(idx, 156).potential, original.potential);
+        let future = pop.training_history(idx, 104, 156);
+        assert!(future.iter().any(|w| w.effective_intensity == 0));
+    }
+
+    #[test]
+    fn injured_npcs_are_not_selected_or_credited_full_season_quota() {
+        let world = WorldGenesis::generate(42);
+        let pop = genesis_lived(42, &world);
+        let idx = (0..pop.len())
+            .find(|&i| !pop.injury_history(i, 52).is_empty())
+            .unwrap();
+        let episode = pop.injury_history(idx, 52)[0].clone();
+        let week = episode.onset_week + 1;
+        assert!(!pop
+            .lineup_indices(pop.club[idx] as usize, week, 50)
+            .contains(&idx));
+        assert!(!pop
+            .lineup_indices_formation(pop.club[idx] as usize, week, (25, 25, 25))
+            .contains(&idx));
+        assert!(pop.appearance_quota(idx, 52, 30) < 30);
+    }
+
+    #[test]
+    fn dated_interventions_preserve_past_and_invalidate_same_date_cache() {
+        use crate::exposure::NpcExposure;
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_developed(42, &world);
+        let idx = (0..pop.len())
+            .find(|&i| pop.birth_age_weeks[i] == 16 * 52)
+            .unwrap();
+        let before = pop.shared_view(idx, 104);
+        let old_future = pop.shared_view(idx, 208);
+        let innate = old_future.potential;
+        let mut e = NpcExposure::balanced(104, Fixed::from_int(2));
+        assert!(pop.record_exposure(idx, e));
+        assert_eq!(pop.shared_view(idx, 104).current, before.current);
+        let future = pop.shared_view(idx, 208);
+        assert_ne!(future.current, old_future.current);
+        assert_eq!(future.potential, innate);
+        assert_eq!(
+            pop.current_ovr(idx, 208),
+            goat_core::derive::ovr(&future.current, future.primary_position).to_int() as u8
+        );
+        e.start_week = 103;
+        assert!(!pop.record_exposure(idx, e));
+        e.start_week = 104;
+        e.focus_share = Fixed::ZERO;
+        assert!(pop.record_exposure(idx, e));
+        assert_ne!(pop.shared_view(idx, 208).current, future.current);
+        assert_eq!(
+            pop.shared_view(idx, 52).current,
+            genesis_developed(42, &world).shared_view(idx, 52).current
+        );
+        for week in [105, 156, 400, 1000] {
+            let hot = pop.shared_view(idx, week).current;
+            let mut cold = pop.clone();
+            cold.shared_cache.get_mut().fill(None);
+            assert_eq!(hot, cold.shared_view(idx, week).current);
+        }
+        e.energy = Fixed::from_int(101);
+        assert!(!pop.record_exposure(idx, e));
+    }
+
+    #[test]
+    fn dated_projection_matches_weekly_reference_over_long_career() {
+        use crate::exposure::NpcExposure;
+        use goat_core::{
+            attrs::ATTR_ARCHETYPES,
+            development::{weekly_decay, weekly_growth},
+        };
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_developed(42, &world);
+        let idx = (0..pop.len())
+            .find(|&i| pop.birth_age_weeks[i] == 16 * 52)
+            .unwrap();
+        let initial = pop.shared_view(idx, 0);
+        let changes = [
+            (0, Fixed::raw(600)),
+            (104, Fixed::raw(1800)),
+            (300, Fixed::ONE),
+        ];
+        for (start, facility) in changes {
+            assert!(pop.record_exposure(idx, NpcExposure::balanced(start, facility)));
+        }
+        let mut current = initial.current;
+        for week in 0..24 * 52 {
+            let plan = Population::exposure_plan(
+                pop.exposure_at(idx, week),
+                16 + week / 52,
+                initial.durability_x10,
+            );
+            for a in 0..NUM_ATTRS {
+                let growth = (weekly_growth(
+                    ATTR_ARCHETYPES[a],
+                    16 + week / 52,
+                    plan.intensity,
+                    plan.energy,
+                    plan.facilities,
+                ) * plan.focus_share
+                    * plan.healthy_share)
+                    .clamp(Fixed::ZERO, goat_core::tuning::GROWTH_SINGLE_WEEK_CAP);
+                let decay = weekly_decay(ATTR_ARCHETYPES[a], 16 + week / 52, plan.decline);
+                let ceiling = (initial.potential[a] * plan.ceiling).max(Fixed::MIN_ATTR);
+                current[a] = ((current[a] + growth).min(ceiling) - decay).max(Fixed::MIN_ATTR);
+            }
+            if week % 52 == 51 || week == 104 || week == 300 {
+                assert_eq!(
+                    pop.shared_view(idx, week + 1).current,
+                    current,
+                    "week {}",
+                    week + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn youth_exposure_uses_intake_epoch_and_expected_health_uses_shared_risk() {
+        use crate::exposure::NpcExposure;
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_developed(42, &world);
+        let first = pop.len();
+        apply_youth_intake(&mut pop, &world, 42, 2);
+        assert!(pop.len() > first);
+        assert!(pop.exposure_history(first).is_empty());
+        assert!(!pop.record_exposure(first, NpcExposure::balanced(103, Fixed::ONE)));
+        assert!(pop.record_exposure(first, NpcExposure::balanced(104, Fixed::ONE)));
+        assert_eq!(pop.shared_view(first, 104).age_weeks, 16 * 52);
+        assert_eq!(pop.shared_view(first, 156).age_weeks, 17 * 52);
+        let mut e = NpcExposure::balanced(0, Fixed::ONE);
+        let fit = Population::exposure_plan(e, 25, 12);
+        e.energy = Fixed::from_int(30);
+        let tired = Population::exposure_plan(e, 25, 8);
+        assert!(fit.healthy_share > tired.healthy_share);
+        e.injury_duration_pct = 1500;
+        assert!(Population::exposure_plan(e, 25, 8).healthy_share < tired.healthy_share);
+    }
+
     use super::*;
     use crate::world::WorldGenesis;
+
+    #[test]
+    fn shared_ranking_promotion_and_cache_agree_without_rerolling_talent() {
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_shared(42, &world);
+        for i in 0..64 {
+            let rating = pop.current_ovr(i, 52);
+            assert_eq!(rating, pop.current_ovr(i, 52));
+            let before = pop.promote(i, 52, "NPC", &world).unwrap();
+            assert_eq!(
+                rating,
+                goat_core::derive::ovr(&before.current, before.primary_position)
+                    .to_int()
+                    .clamp(1, 99) as u8
+            );
+            assert!(before
+                .current
+                .iter()
+                .zip(before.potential)
+                .all(|(c, p)| *c <= p));
+            pop.club[i] = (pop.club[i] + 1) % world.clubs.len() as u16;
+            let after = pop.promote(i, 52, "NPC", &world).unwrap();
+            assert_eq!(before.potential, after.potential);
+            assert_eq!(before.current, after.current);
+        }
+        let rebuilt = genesis_shared(42, &world);
+        assert_eq!(pop.current_ovr(0, 520), rebuilt.current_ovr(0, 520));
+    }
 
     #[test]
     fn genesis_is_full_and_columnar() {
@@ -1347,5 +2653,515 @@ mod tests {
         }
         let pct = out * 100 / total;
         assert!((1..=6).contains(&pct), "NPC outage {pct}% (target ~3%)");
+    }
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+    #[test]
+    fn observed_recovery_crosses_seasons_without_forecasting_retired_players() {
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_dated(42, &world, 2023);
+        let boundary = pop
+            .chronology()
+            .unwrap()
+            .frame(1)
+            .next_preparation_start
+            .div_ceil(7);
+        let (idx, episode) = (0..128)
+            .find_map(|idx| {
+                pop.injury_history(idx, boundary + 12)
+                    .into_iter()
+                    .find(|e| e.onset_week <= boundary && e.expected_recovery_week > boundary)
+                    .map(|e| (idx, e))
+            })
+            .expect("fixture seed has an injury spanning the annual boundary");
+        let active = pop.injury_history(idx, boundary);
+        let active = active
+            .iter()
+            .find(|e| e.onset_week == episode.onset_week)
+            .unwrap();
+        assert_eq!(active.recovered_week, None);
+        assert!(matches!(
+            pop.medical_status(idx, boundary).unwrap().phase,
+            goat_core::medical::RecoveryPhase::Injured { .. }
+        ));
+        let returned = episode.recovered_week.unwrap();
+        assert_eq!(returned, episode.expected_recovery_week);
+        assert!(matches!(
+            pop.medical_status(idx, returned).unwrap().phase,
+            goat_core::medical::RecoveryPhase::Returning {
+                weeks_since_return: 0
+            }
+        ));
+        let rows = pop.training_history(idx, returned - 1, returned);
+        assert!(rows[0].injury_before > 0 && rows[0].injury_after == 0);
+        // Stop medical simulation at retirement, before expected recovery.
+        pop.retirement_days[idx] = boundary * 7;
+        pop.shared_cache.get_mut().fill(None);
+        pop.life_cache.get_mut().fill(None);
+        let stopped = pop.injury_history(idx, boundary + 30);
+        assert_eq!(stopped.last().unwrap().recovered_week, None);
+        assert!(pop.medical_status(pop.len(), boundary).is_none());
+    }
+
+    #[test]
+    fn summer_has_no_league_plan_but_observed_national_load_and_june_tail_count() {
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_dated(42, &world, 2023);
+        let c = pop.chronology().unwrap();
+        let close = c.frame(1).next_preparation_start;
+        let id = crate::workload::league_fixture_id(42, 1, 0, 0);
+        // Moving the opener to June 30 removes its original date, even at a partial week.
+        assert!(pop.record_match_load(goat_core::history::NpcMatchLoad {
+            competition_id: 1,
+            pop_idx: 0,
+            fixture_id: id,
+            epoch_day: close - 1,
+            minutes: 30
+        }));
+        assert!(!pop.record_match_load(goat_core::history::NpcMatchLoad {
+            competition_id: 1,
+            pop_idx: 0,
+            fixture_id: 999,
+            epoch_day: close + 3,
+            minutes: 90
+        }));
+        let full = pop.training_history(0, 0, close / 7);
+        let played: u32 = full.iter().map(|w| w.league_match_count as u32).sum();
+        assert_eq!(pop.appearance_quota(0, close / 7, 0), played + 1);
+        let summer = close + 10;
+        assert!(pop.record_match_load(goat_core::history::NpcMatchLoad {
+            competition_id: 6,
+            pop_idx: 0,
+            fixture_id: 999,
+            epoch_day: summer,
+            minutes: 90
+        }));
+        let doses = pop.fixture_minutes_for_week(0, summer / 7);
+        assert!(doses
+            .iter()
+            .any(|d| d.observed && d.minutes == 90 && d.competition_id == 6));
+        assert!(doses.iter().all(|d| d.competition_id != 1));
+        let rows = pop.training_history(0, summer / 7, summer / 7 + 1);
+        assert_eq!(rows[0].minutes_played, 90);
+        assert_eq!(rows[0].league_match_count, 0);
+        for season in 1..=20 {
+            let f = c.frame(season);
+            for round in 0..crate::fixtures::ROUNDS_PER_SEASON {
+                let day = crate::calendar::dated_fixture_day(c, season, round);
+                assert!(day >= f.start_day && day <= f.end_day);
+                assert_eq!(
+                    c.weekday(day),
+                    if crate::calendar::WEEK_MATCH_COUNTS[crate::calendar::round_to_week(round)]
+                        == 2
+                        && round
+                            == crate::calendar::week_to_rounds(crate::calendar::round_to_week(
+                                round
+                            ))
+                            .start
+                    {
+                        1
+                    } else {
+                        5
+                    }
+                );
+            }
+        }
+    }
+}
+
+crate::checkpoint::fields!(Population {
+    fixture_date_binding,
+    registration_fixtures,
+    dated_rosters,
+    original_clubs,
+    affiliations,
+    contract_ends,
+    dated_exposure,
+    sampled_health,
+    scheduled_load,
+    chronology,
+    dated_fixtures,
+    fixture_days,
+    fixture_seasons,
+    calendar_through_day,
+    week_cycles,
+    entry_days,
+    entry_cycles,
+    retirement_days,
+    load_world_seed,
+    observed_loads,
+    fixture_overrides,
+    availability_cache,
+    life_cache,
+    exposures,
+    shared_facilities,
+    shared_cache,
+    seed,
+    club,
+    nation,
+    position,
+    goalkeeper,
+    birth_age_weeks,
+    potential_ovr,
+    intake_week,
+    career_goals,
+    career_apps,
+    career_titles,
+    form
+});
+
+impl Population {
+    /// Per-player planned dates suppress phantom league load before a postponed match.
+    pub(crate) fn apply_fixture_dates(
+        &mut self,
+        cal: &goat_core::competitions::CompetitionCalendar,
+        season: u32,
+    ) {
+        let mut binding = cal
+            .fixtures
+            .iter()
+            .chain(cal.results.iter().map(|r| &r.fixture))
+            .filter(|f| f.season == season && f.competition == 1)
+            .map(|f| (f.id, f.workload_id, f.home, f.away, f.original_day, f.day))
+            .collect::<Vec<_>>();
+        binding.sort_unstable();
+        if self.fixture_date_binding.0 == season && self.fixture_date_binding.1 == binding {
+            return;
+        }
+        self.fixture_date_binding = (season, binding);
+        if self.dated_rosters {
+            let clubs = self
+                .original_clubs
+                .iter()
+                .chain(self.club.iter())
+                .copied()
+                .max()
+                .map_or(0, |club| club as usize + 1)
+                .max(crate::world::NUM_CLUBS);
+            let mut fixtures = vec![Vec::new(); clubs];
+            for f in cal
+                .fixtures
+                .iter()
+                .chain(cal.results.iter().map(|r| &r.fixture))
+                .filter(|f| f.season <= season && f.competition == 1)
+            {
+                let dose = crate::workload::MatchDose {
+                    competition_id: 1,
+                    fixture_id: f.workload_id,
+                    epoch_day: f.day,
+                    minutes: 0,
+                    observed: false,
+                };
+                fixtures[f.home as usize].push(dose);
+                fixtures[f.away as usize].push(dose);
+            }
+            for club in &mut fixtures {
+                club.sort_by_key(|d| (d.epoch_day, d.fixture_id));
+            }
+            let old_days = self
+                .registration_fixtures
+                .iter()
+                .flatten()
+                .map(|d| (d.fixture_id, d.epoch_day))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let new_days = fixtures
+                .iter()
+                .flatten()
+                .map(|d| (d.fixture_id, d.epoch_day))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let affected = old_days
+                .iter()
+                .filter(|(id, day)| new_days.get(id) != Some(day))
+                .map(|(_, day)| *day)
+                .chain(
+                    new_days
+                        .iter()
+                        .filter(|(id, day)| old_days.get(id) != Some(day))
+                        .map(|(_, day)| *day),
+                )
+                .min();
+            if let Some(day) = affected {
+                for idx in 0..self.len() {
+                    self.invalidate_registration_forecast(idx, day / 7);
+                }
+            }
+            self.registration_fixtures = fixtures;
+            return;
+        }
+        let overridden_ids = self
+            .fixture_overrides
+            .keys()
+            .map(|&(_, id)| id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut by_club =
+            std::collections::BTreeMap::<u32, Vec<&goat_core::competitions::DatedFixture>>::new();
+        for f in cal
+            .fixtures
+            .iter()
+            .chain(cal.results.iter().map(|r| &r.fixture))
+            .filter(|f| {
+                f.season == season
+                    && f.competition == 1
+                    && (f.day != f.original_day || overridden_ids.contains(&f.workload_id))
+            })
+        {
+            by_club.entry(f.home).or_default().push(f);
+            by_club.entry(f.away).or_default().push(f);
+        }
+        let mut clubs = Vec::new();
+        for idx in 0..self.len() {
+            clubs.clear();
+            if self.dated_rosters {
+                clubs.push(self.original_clubs[idx] as u32);
+                for &(_, club) in self.club_history(idx) {
+                    if !clubs.contains(&(club as u32)) {
+                        clubs.push(club as u32);
+                    }
+                }
+            } else {
+                clubs.push(self.club[idx] as u32);
+            }
+            for &club in &clubs {
+                if let Some(fixtures) = by_club.get(&club) {
+                    for f in fixtures {
+                        if self.dated_rosters
+                            && self.club_at(idx, f.day).map(u32::from) != Some(club)
+                        {
+                            continue;
+                        }
+                        let key = (idx, f.workload_id);
+                        if self.fixture_overrides.get(&key) == Some(&f.day) {
+                            continue;
+                        }
+                        let previous = if f.day == f.original_day {
+                            self.fixture_overrides.remove(&key)
+                        } else {
+                            self.fixture_overrides.insert(key, f.day)
+                        }
+                        .unwrap_or(f.original_day);
+                        if previous == f.day {
+                            continue;
+                        }
+                        let affected = previous.min(f.original_day).min(f.day) / 7;
+                        if self.shared_cache.get_mut()[idx]
+                            .is_some_and(|(week, _, _)| week > affected)
+                        {
+                            self.shared_cache.get_mut()[idx] = None;
+                            self.life_cache.get_mut()[idx] = None;
+                        }
+                        if self.availability_cache.get_mut()[idx]
+                            .is_some_and(|(week, _, _)| week > affected)
+                        {
+                            self.availability_cache.get_mut()[idx] = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pub(crate) fn calendar_for_replay(&self) -> Option<goat_core::chronology::Chronology> {
+        self.chronology
+    }
+    pub(crate) fn checkpoint_valid(
+        &self,
+        clubs: usize,
+        seed: u64,
+        calendar: goat_core::chronology::Chronology,
+    ) -> bool {
+        let n = self.len();
+        if self.dated_rosters
+            && (self.registration_fixtures.iter().any(|fs| {
+                fs.windows(2)
+                    .any(|v| (v[0].epoch_day, v[0].fixture_id) > (v[1].epoch_day, v[1].fixture_id))
+            }) || self.original_clubs.len() != n
+                || self.contract_ends.len() != n
+                || self
+                    .original_clubs
+                    .iter()
+                    .any(|&club| club as usize >= clubs)
+                || self.affiliations.iter().any(|(&idx, entries)| {
+                    idx >= n
+                        || entries.is_empty()
+                        || entries.windows(2).any(|v| v[0].0 >= v[1].0)
+                        || entries
+                            .iter()
+                            .any(|&(day, club)| day < self.entry_day(idx) || club as usize >= clubs)
+                        || entries.last().unwrap().1 != self.club[idx]
+                }))
+        {
+            return false;
+        }
+        if n == 0
+            || !self.dated_exposure
+            || !self.sampled_health
+            || !self.scheduled_load
+            || self.load_world_seed != seed
+            || self.chronology != Some(calendar)
+            || [
+                self.club.len(),
+                self.nation.len(),
+                self.position.len(),
+                self.goalkeeper.len(),
+                self.birth_age_weeks.len(),
+                self.potential_ovr.len(),
+                self.intake_week.len(),
+                self.career_goals.len(),
+                self.career_apps.len(),
+                self.career_titles.len(),
+                self.form.len(),
+                self.shared_facilities.len(),
+                self.entry_days.len(),
+                self.entry_cycles.len(),
+                self.retirement_days.len(),
+                self.availability_cache.borrow().len(),
+                self.life_cache.borrow().len(),
+                self.shared_cache.borrow().len(),
+            ]
+            .iter()
+            .any(|&len| len != n)
+            || self.club.iter().any(|&c| c as usize >= clubs)
+            || self.position.iter().any(|&p| p > 2)
+            || self.potential_ovr.iter().any(|&p| !(1..=99).contains(&p))
+            || self
+                .nation
+                .iter()
+                .any(|&v| v as usize >= crate::world::NUM_NATIONS)
+            || self.week_cycles.borrow().len() != self.dated_fixtures.borrow().len()
+            || self.fixture_overrides.keys().any(|&(idx, _)| idx >= n)
+            || !self.observed_loads.checkpoint_valid(n)
+            || !self.exposures.checkpoint_valid(n)
+        {
+            return false;
+        }
+        let cached = self.shared_cache.borrow();
+        let life = self.life_cache.borrow();
+        for idx in 0..n {
+            if let Some((week, attrs, ovr)) = cached[idx] {
+                if week < self.intake_week[idx]
+                    || ovr > 99
+                    || attrs
+                        .iter()
+                        .any(|&a| a < Fixed::MIN_ATTR || a > Fixed::MAX_ATTR)
+                {
+                    return false;
+                }
+                if life[idx].is_none_or(|(date, health)| {
+                    date != week
+                        || health.energy < Fixed::ZERO
+                        || health.energy > Fixed::from_int(100)
+                }) {
+                    return false;
+                }
+            } else if life[idx].is_some() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod dated_reschedule_tests {
+    use super::*;
+    #[test]
+    fn cancelling_postponement_removes_old_load_override() {
+        use goat_core::competitions::{CompetitionCalendar, DatedFixture};
+        let world = WorldGenesis::generate(42);
+        let mut pop = genesis_dated(42, &world, 2023);
+        let id = crate::workload::league_fixture_id(42, 1, 0, 0);
+        let original =
+            crate::calendar::dated_fixture_day(goat_core::chronology::Chronology::new(2023), 1, 0);
+        let mut cal = CompetitionCalendar {
+            prepared_through: 1,
+            fixtures: vec![DatedFixture {
+                id: 1,
+                workload_id: id,
+                season: 1,
+                competition: 1,
+                region: 0,
+                round: 0,
+                slot: 0,
+                stage: 0,
+                leg: 0,
+                original_day: original,
+                day: original + 7,
+                home: 0,
+                away: 1,
+                priority: 1,
+            }],
+            ..Default::default()
+        };
+        pop.apply_fixture_dates(&cal, 1);
+        assert_eq!(pop.fixture_overrides.get(&(0, id)), Some(&(original + 7)));
+        let _ = pop.current_ovr(0, 20);
+        cal.fixtures[0].day = original;
+        pop.apply_fixture_dates(&cal, 1);
+        assert!(!pop.fixture_overrides.contains_key(&(0, id)));
+        let cold = genesis_dated(42, &world, 2023);
+        assert_eq!(pop.current_ovr(0, 20), cold.current_ovr(0, 20));
+        assert_eq!(pop.medical_status(0, 20), cold.medical_status(0, 20));
+    }
+}
+
+impl Population {
+    /// Club registration at the actual date, including before a mid-season move.
+    pub fn club_at(&self, idx: usize, day: u32) -> Option<u16> {
+        if idx >= self.len() || day < self.entry_day(idx) {
+            return None;
+        }
+        if !self.dated_rosters {
+            return Some(self.club[idx]);
+        }
+        let entries = self.club_history(idx);
+        let n = entries.partition_point(|&(d, _)| d <= day);
+        Some(
+            n.checked_sub(1)
+                .map_or(self.original_clubs[idx], |n| entries[n].1),
+        )
+    }
+    /// Sparse registration history; player indices never change after a transfer.
+    pub fn club_history(&self, idx: usize) -> &[(u32, u16)] {
+        self.affiliations.get(&idx).map_or(&[], Vec::as_slice)
+    }
+    /// Exclusive contract expiry: June 30 is covered, July 1 requires renewal.
+    pub fn contract_end_day(&self, idx: usize) -> Option<u32> {
+        self.contract_ends.get(idx).copied()
+    }
+    pub(crate) fn initial_contract_end(&self, idx: usize, day: u32) -> u32 {
+        let c = self.chronology.expect("dated contracts require chronology");
+        let years = 1 + (self.seed[idx] % 4) as u32;
+        c.frame(c.planning_season(day) + years).preparation_start
+    }
+    pub(crate) fn enable_dated_rosters(&mut self) {
+        self.dated_rosters = true;
+        self.original_clubs = self.club.clone();
+        self.affiliations.clear();
+        self.contract_ends = (0..self.len())
+            .map(|i| self.initial_contract_end(i, self.entry_day(i)))
+            .collect();
+    }
+    fn invalidate_registration_forecast(&mut self, idx: usize, week: u32) {
+        if self.shared_cache.get_mut()[idx].is_some_and(|(date, _, _)| date > week) {
+            self.shared_cache.get_mut()[idx] = None;
+            self.life_cache.get_mut()[idx] = None;
+        }
+        if self.availability_cache.get_mut()[idx].is_some_and(|(date, _, _)| date > week) {
+            self.availability_cache.get_mut()[idx] = None;
+        }
+    }
+    pub(crate) fn move_club(&mut self, idx: usize, club: u16, day: u32) {
+        self.invalidate_registration_forecast(idx, day / 7);
+        self.fixture_date_binding = (0, Vec::new());
+        let entries = self.affiliations.entry(idx).or_default();
+        if entries.last().is_some_and(|&(d, _)| d == day) {
+            entries.last_mut().unwrap().1 = club;
+        } else {
+            entries.push((day, club));
+        }
+        self.club[idx] = club;
+        self.contract_ends[idx] = self.initial_contract_end(idx, day);
     }
 }

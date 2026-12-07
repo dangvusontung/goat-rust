@@ -167,6 +167,28 @@ pub fn sim_league_season(
     world_seed: u64,
     season: u32,
 ) -> Table {
+    sim_league_season_with_scores(world, league_id, clubs, world_seed, season, &[])
+}
+
+/// Live promotion uses the same played outcomes as replay; missing fixtures stay light.
+pub fn sim_league_season_with_scores(
+    world: &WorldGenesis,
+    league_id: LeagueId,
+    clubs: &[ClubId],
+    world_seed: u64,
+    season: u32,
+    scores: &[goat_core::deep::DeepFixtureResult],
+) -> Table {
+    let scored = scores
+        .iter()
+        .filter(|r| r.season == season && r.league as usize == league_id)
+        .map(|r| {
+            (
+                (r.round as usize, r.home as usize, r.away as usize),
+                (r.home_goals, r.away_goals),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     let mut table = Table::new(clubs);
     for round in 0..crate::fixtures::ROUNDS_PER_SEASON {
         let mut rng = GoatRng::new(
@@ -182,6 +204,10 @@ pub fn sim_league_season(
                 world.clubs[f.away].strength,
                 &mut rng,
             );
+            let (gf, ga) = scored
+                .get(&(round, f.home, f.away))
+                .copied()
+                .unwrap_or((gf, ga));
             table.apply_result(f.home, f.away, gf, ga);
         }
     }
@@ -305,9 +331,11 @@ fn open_transfer_windows(
 /// of `WorldState::managers`/`club_manager`/`free_agents`).
 pub struct ReplayCache {
     world_seed: u64,
+    market_events: u32,
     /// Highest season whose promotion/relegation has been resolved into `membership`.
     /// `0` means genesis-static membership (no season played yet).
     resolved_through: u32,
+    ranking: Option<crate::ranking::RankingHistory>,
     membership: Vec<Vec<ClubId>>,
     /// Population reused across the whole replay — genesis identity/potential columns are
     /// pure functions of `world_seed`, so one `Population` serves the entire cache lifetime.
@@ -336,7 +364,9 @@ impl ReplayCache {
     pub fn new(world: &WorldGenesis, world_seed: u64) -> Self {
         Self {
             world_seed,
+            market_events: 0,
             resolved_through: 0,
+            ranking: None,
             membership: world.static_league_clubs(),
             pop: crate::population::genesis(world_seed, world),
             club_budgets: world.clubs.iter().map(|c| c.budget).collect(),
@@ -344,6 +374,69 @@ impl ReplayCache {
             managers: ManagerPool::genesis(world_seed, world),
             last_transfers: Vec::new(),
         }
+    }
+
+    /// Frozen constant-exposure model (simulation versions 3–5).
+    pub fn new_shared(world: &WorldGenesis, world_seed: u64) -> Self {
+        let mut cache = Self::new(world, world_seed);
+        cache.pop = crate::population::genesis_shared(world_seed, world);
+        cache
+    }
+
+    /// Current model cache; derived population is regenerated, never added to saves.
+    pub fn new_developed(world: &WorldGenesis, world_seed: u64) -> Self {
+        let mut cache = Self::new(world, world_seed);
+        cache.pop = crate::population::genesis_developed(world_seed, world);
+        cache
+    }
+
+    pub fn new_lived(world: &WorldGenesis, world_seed: u64) -> Self {
+        let mut cache = Self::new(world, world_seed);
+        cache.pop = crate::population::genesis_lived(world_seed, world);
+        cache
+    }
+
+    pub fn new_scheduled(world: &WorldGenesis, world_seed: u64) -> Self {
+        let mut cache = Self::new(world, world_seed);
+        cache.pop = crate::population::genesis_scheduled(world_seed, world);
+        cache
+    }
+    pub fn new_dated(world: &WorldGenesis, world_seed: u64, base_year: u32) -> Self {
+        let mut cache = Self::new(world, world_seed);
+        cache.pop = crate::population::genesis_dated(world_seed, world, base_year);
+        cache
+    }
+    /// Ranked deep replay adds derived continental history; old factories stay frozen.
+    pub fn new_ranked(world: &WorldGenesis, seed: u64, base_year: u32) -> Self {
+        let mut cache = Self::new_dated(world, seed, base_year);
+        cache.ranking = Some(Default::default());
+        cache
+    }
+    pub fn league_scores(&self, world: &WorldGenesis) -> Vec<crate::deep::LeagueScore> {
+        self.ranking.as_ref().map_or_else(
+            || crate::deep::initial_scores(world),
+            |history| history.scores(world),
+        )
+    }
+    pub fn ranking_history(&self) -> Option<&crate::ranking::RankingHistory> {
+        self.ranking.as_ref()
+    }
+    pub(crate) fn override_coefficients(
+        &mut self,
+        years: &[goat_core::competitions::CoefficientYear],
+    ) {
+        if let Some(ranking) = &mut self.ranking {
+            for year in years {
+                ranking.replace_year(crate::ranking::AnnualCoefficient {
+                    season: year.season,
+                    points: year.points.clone(),
+                    entrants: year.entrants.clone(),
+                });
+            }
+        }
+    }
+    pub fn record_match_load(&mut self, load: goat_core::history::NpcMatchLoad) -> bool {
+        self.pop.record_match_load(load)
     }
 
     /// Overlay path-dependent state loaded from an existing save
@@ -388,8 +481,21 @@ impl ReplayCache {
         &self.managers
     }
 
+    /// Canonical membership after the resolved season boundaries.
+    pub fn membership(&self) -> &[Vec<ClubId>] {
+        &self.membership
+    }
+
     pub fn pop(&self) -> &Population {
         &self.pop
+    }
+
+    pub(crate) fn population_mut(&mut self) -> &mut Population {
+        &mut self.pop
+    }
+
+    pub(crate) fn into_population(self) -> Population {
+        self.pop
     }
 
     /// Every transfer the most recent `advance_one_season` call executed.
@@ -431,8 +537,76 @@ impl ReplayCache {
     /// tactical_identity all mutate now (module doc's "wider-than-usual ripple", propagated
     /// to every caller by this slice).
     pub fn advance_one_season(&mut self, world: &mut WorldGenesis) -> Vec<PromoRelegationEvent> {
+        self.advance_one_season_with_orbit(world, &[])
+    }
+
+    /// Shared reconstruction of market, development and real orbit workload.
+    pub fn advance_one_season_with_orbit(
+        &mut self,
+        world: &mut WorldGenesis,
+        records: &[goat_core::state::OrbitMatchRecord],
+    ) -> Vec<PromoRelegationEvent> {
+        self.advance_one_season_with_deep(world, records, &[])
+    }
+
+    /// Preserve played deep scorelines through standings, title and promotion replay.
+    pub fn advance_one_season_with_deep(
+        &mut self,
+        world: &mut WorldGenesis,
+        records: &[goat_core::state::OrbitMatchRecord],
+        scores: &[goat_core::deep::DeepFixtureResult],
+    ) -> Vec<PromoRelegationEvent> {
+        self.advance_scored_season(world, records, scores, None)
+    }
+    /// Dated continental scores replace the batch coefficient simulation.
+    pub(crate) fn advance_one_season_with_dated(
+        &mut self,
+        world: &mut WorldGenesis,
+        records: &[goat_core::state::OrbitMatchRecord],
+        scores: &[goat_core::deep::DeepFixtureResult],
+        calendar: &goat_core::competitions::CompetitionCalendar,
+    ) -> Vec<PromoRelegationEvent> {
         let season = self.resolved_through + 1;
-        let elapsed_weeks = season * 52;
+        let c = self.pop.calendar_for_replay().unwrap();
+        self.advance_market(world, season, c.frame(season).end_day, Some(calendar));
+        self.advance_scored_season(world, records, scores, Some(calendar))
+    }
+    fn advance_scored_season(
+        &mut self,
+        world: &mut WorldGenesis,
+        records: &[goat_core::state::OrbitMatchRecord],
+        scores: &[goat_core::deep::DeepFixtureResult],
+        dated_calendar: Option<&goat_core::competitions::CompetitionCalendar>,
+    ) -> Vec<PromoRelegationEvent> {
+        let season = self.resolved_through + 1;
+        let elapsed_weeks = self.pop.season_end_week(season);
+        let apps_before = self.pop.career_apps.clone();
+        if records.iter().any(|r| {
+            r.season == season
+                && (r.fixture.is_some() || r.round & goat_core::competitions::EXTRA_ROUND != 0)
+        }) {
+            let calendar = self
+                .pop
+                .calendar_for_replay()
+                .expect("dated competition credits need chronology");
+            let loads = (0..self.pop.len())
+                .flat_map(|i| self.pop.observed_match_loads(i))
+                .collect::<Vec<_>>();
+            crate::orbit::apply_dated_records(
+                &mut self.pop,
+                self.world_seed,
+                calendar,
+                season,
+                records,
+                &loads,
+            );
+        } else {
+            for record in records.iter().filter(|r| r.season == season) {
+                crate::orbit::apply_orbit_record(&mut self.pop, record);
+            }
+        }
+
+        let overlay = crate::orbit::season_overlay(records, season);
 
         // Overlay this cache's own path-dependent budget/academy state onto `world.clubs`
         // for the duration of this call (module doc: every existing Club-mutating function
@@ -447,61 +621,105 @@ impl ReplayCache {
         let league_of = league_of_club(&self.membership, world.clubs.len());
         let mut transfers = Vec::new();
 
-        // 1. Winter window: budgets top up, then both buy-lanes run, then youth investment.
-        open_transfer_windows(world, &self.pop, &league_of, elapsed_weeks);
-        transfers.extend(run_transfer_pass_with_log(
-            &mut self.pop,
-            world,
-            self.world_seed,
-            season,
-            0,
-            TransferLane::WeakestPosition,
-        ));
-        transfers.extend(run_transfer_pass_with_log(
-            &mut self.pop,
-            world,
-            self.world_seed,
-            season,
-            0,
-            TransferLane::GemHunt,
-        ));
-        run_academy_investment_pass(world); // Slice 6 §6.4's always-invest-the-cap policy
-
+        // Legacy economy keeps its frozen annual ordering. Dated careers already
+        // executed these operations through their chronological market cursor.
+        if !self.pop.dated_rosters {
+            // 1. Winter window: budgets top up, then both buy-lanes run, then youth investment.
+            open_transfer_windows(world, &self.pop, &league_of, elapsed_weeks);
+            transfers.extend(run_transfer_pass_with_log(
+                &mut self.pop,
+                world,
+                self.world_seed,
+                season,
+                0,
+                TransferLane::WeakestPosition,
+            ));
+            transfers.extend(run_transfer_pass_with_log(
+                &mut self.pop,
+                world,
+                self.world_seed,
+                season,
+                0,
+                TransferLane::GemHunt,
+            ));
+            run_academy_investment_pass(world); // Slice 6 §6.4's always-invest-the-cap policy
+        }
         // 2. The season's matches — captures per-match points for manager form (Slice 8.1).
-        let (_results, tables, match_points) = batch_tick_season_with_match_points(
-            &mut self.pop,
-            world,
-            &self.membership,
-            self.world_seed,
-            season,
-            elapsed_weeks,
-        );
+        let (_results, tables, match_points) =
+            if let Some(cal) = dated_calendar.filter(|cal| cal.market_enabled) {
+                crate::market::finish_dated_season(
+                    &mut self.pop,
+                    world,
+                    &self.membership,
+                    cal,
+                    self.world_seed,
+                    season,
+                    records,
+                )
+            } else if overlay.is_some() || !scores.is_empty() {
+                crate::batch_tick::batch_tick_season_deep_with_match_points(
+                    &mut self.pop,
+                    world,
+                    &self.membership,
+                    self.world_seed,
+                    season,
+                    elapsed_weeks,
+                    overlay.as_ref(),
+                    scores,
+                )
+            } else {
+                batch_tick_season_with_match_points(
+                    &mut self.pop,
+                    world,
+                    &self.membership,
+                    self.world_seed,
+                    season,
+                    elapsed_weeks,
+                )
+            };
+        if let Some(history) = &mut self.ranking {
+            let year = dated_calendar
+                .and_then(|cal| cal.coefficients.iter().find(|y| y.season == season))
+                .map(|y| crate::ranking::AnnualCoefficient {
+                    season: y.season,
+                    points: y.points.clone(),
+                    entrants: y.entrants.clone(),
+                })
+                .unwrap_or_else(|| {
+                    crate::ranking::simulate_annual(world, &tables, self.world_seed, season)
+                });
+            assert!(history.record(year));
+        }
         self.managers.record_match_points(&match_points);
 
-        // 3. Summer window: same three passes again, off the post-season-matches budget
-        // state.
-        open_transfer_windows(world, &self.pop, &league_of, elapsed_weeks);
-        transfers.extend(run_transfer_pass_with_log(
-            &mut self.pop,
-            world,
-            self.world_seed,
-            season,
-            1,
-            TransferLane::WeakestPosition,
-        ));
-        transfers.extend(run_transfer_pass_with_log(
-            &mut self.pop,
-            world,
-            self.world_seed,
-            season,
-            1,
-            TransferLane::GemHunt,
-        ));
-        run_academy_investment_pass(world);
+        if !self.pop.dated_rosters {
+            // 3. Summer window: same three passes again, off the post-season-matches budget
+            // state.
+            open_transfer_windows(world, &self.pop, &league_of, elapsed_weeks);
+            transfers.extend(run_transfer_pass_with_log(
+                &mut self.pop,
+                world,
+                self.world_seed,
+                season,
+                1,
+                TransferLane::WeakestPosition,
+            ));
+            transfers.extend(run_transfer_pass_with_log(
+                &mut self.pop,
+                world,
+                self.world_seed,
+                season,
+                1,
+                TransferLane::GemHunt,
+            ));
+            run_academy_investment_pass(world);
+        }
         for club in &mut world.clubs {
             decay_academy_boost(club); // once per season, after both windows (Slice 6.3)
         }
-        self.last_transfers = transfers;
+        if !self.pop.dated_rosters {
+            self.last_transfers = transfers;
+        }
 
         // 4. Manager evaluation — after a full season of form data, before next season's
         //    roster churn (round-3 Slice 4's youth intake) so a freshly-fired club's
@@ -525,8 +743,17 @@ impl ReplayCache {
             }
         }
 
+        for (idx, before) in apps_before.into_iter().enumerate() {
+            let apps = self.pop.career_apps[idx].saturating_sub(before);
+            let facilities = world.clubs[self.pop.club[idx] as usize].facilities_mult();
+            self.pop
+                .record_season_workload(idx, elapsed_weeks, apps, facilities);
+        }
+
         // 5. Existing round-3/round-2 machinery, untouched.
-        apply_youth_intake(&mut self.pop, world, self.world_seed, season); // round-3 §4.6
+        if !self.pop.dated_rosters {
+            apply_youth_intake(&mut self.pop, world, self.world_seed, season);
+        } // round-3 §4.6
         let events = apply_season_end(world, &mut self.membership, season, &tables);
         self.resolved_through = season;
 
@@ -983,5 +1210,186 @@ mod tests {
         // Empty membership is a no-op (pre-first-promotion / pre-v18 saves).
         overlay_nation_membership(&mut world, nation, &[]);
         assert_eq!(world.leagues[top].clubs[0], promoted_club);
+    }
+}
+
+crate::checkpoint::fields!(ReplayCache {
+    world_seed,
+    market_events,
+    resolved_through,
+    ranking,
+    membership,
+    pop,
+    club_budgets,
+    academy_boosts,
+    managers,
+    last_transfers
+});
+
+impl ReplayCache {
+    pub(crate) fn checkpoint_valid(
+        &self,
+        world: &WorldGenesis,
+        seed: u64,
+        season: u32,
+        calendar: goat_core::chronology::Chronology,
+    ) -> bool {
+        let clubs = world.clubs.len();
+        let managers = &self.managers;
+        if self.world_seed != seed
+            || self.resolved_through.checked_add(1) != Some(season)
+            || self.membership.len() != world.leagues.len()
+            || self.club_budgets.len() != clubs
+            || self.academy_boosts.len() != clubs
+            || self
+                .academy_boosts
+                .iter()
+                .any(|&v| v > crate::world::ACADEMY_BOOST_MAX)
+            || managers.club_manager.len() != clubs
+            || managers.managers.len() != clubs + crate::manager::MANAGER_POOL_SIZE
+            || !self.pop.checkpoint_valid(clubs, seed, calendar)
+        {
+            return false;
+        }
+        let mut seen = vec![false; clubs];
+        for (league, members) in self.membership.iter().enumerate() {
+            if members.len() != world.leagues[league].max_clubs as usize {
+                return false;
+            }
+            for &club in members {
+                if club >= clubs
+                    || seen[club]
+                    || world.clubs[club].nation != world.leagues[league].nation
+                {
+                    return false;
+                }
+                seen[club] = true;
+            }
+        }
+        let mut hired = vec![false; managers.managers.len()];
+        for &id in managers.club_manager.iter().chain(&managers.free_agents) {
+            let i = id as usize;
+            if i >= hired.len() || hired[i] {
+                return false;
+            }
+            hired[i] = true;
+        }
+        if !hired.into_iter().all(|v| v) {
+            return false;
+        }
+        if managers.managers.iter().enumerate().any(|(i, m)| {
+            m.id as usize != i
+                || m.recent_idx as usize >= crate::manager::MANAGER_FORM_WINDOW
+                || m.recent_points.iter().any(|&p| p > 3)
+        }) {
+            return false;
+        }
+        if let Some(history) = &self.ranking {
+            let years = history.years();
+            let count = (season.saturating_sub(1) as usize).min(crate::ranking::WINDOW);
+            if years.len() != count
+                || years.iter().enumerate().any(|(i, y)| {
+                    y.season != season - count as u32 + i as u32
+                        || y.points.len() != world.nations.len()
+                        || y.entrants.len() != world.nations.len()
+                })
+            {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+impl ReplayCache {
+    pub(crate) fn enable_dated_market(&mut self) {
+        self.pop.enable_dated_rosters();
+    }
+    /// Fixed domain dates, independent of fixture count and renderer reads.
+    pub(crate) fn advance_market(
+        &mut self,
+        world: &mut WorldGenesis,
+        season: u32,
+        through: u32,
+        calendar: Option<&goat_core::competitions::CompetitionCalendar>,
+    ) {
+        if !self.pop.dated_rosters {
+            return;
+        }
+        let c = self.pop.calendar_for_replay().unwrap();
+        for (index, event) in crate::market::events(c, season).into_iter().enumerate() {
+            let serial = (season - 1) * crate::market::EVENTS_PER_SEASON + index as u32;
+            if serial < self.market_events || event.day > through {
+                continue;
+            }
+            assert_eq!(
+                serial, self.market_events,
+                "market dates must advance monotonically"
+            );
+            for (i, club) in world.clubs.iter_mut().enumerate() {
+                club.budget = self.club_budgets[i];
+                club.academy_boost = self.academy_boosts[i];
+            }
+            let week = event.day / 7;
+            if event.kind == crate::market::MarketEventKind::SummerOpen {
+                for idx in 0..self.pop.len() {
+                    if self.pop.contract_ends[idx] <= event.day && !self.pop.is_retired(idx, week) {
+                        self.pop.contract_ends[idx] = self.pop.initial_contract_end(idx, event.day);
+                    }
+                }
+                if season > 1 {
+                    crate::population::apply_youth_intake_at(
+                        &mut self.pop,
+                        world,
+                        self.world_seed,
+                        season - 1,
+                        week,
+                        Some(event.day),
+                    );
+                }
+            }
+            let opening = matches!(
+                event.kind,
+                crate::market::MarketEventKind::SummerOpen
+                    | crate::market::MarketEventKind::WinterOpen
+            );
+            let league_of = league_of_club(&self.membership, world.clubs.len());
+            if opening {
+                open_transfer_windows(world, &self.pop, &league_of, week);
+            }
+            let window = u8::from(matches!(
+                event.kind,
+                crate::market::MarketEventKind::SummerOpen
+                    | crate::market::MarketEventKind::SummerClose
+            ));
+            let lane = if opening {
+                TransferLane::WeakestPosition
+            } else {
+                TransferLane::GemHunt
+            };
+            self.last_transfers = crate::transfers::run_transfer_pass_at(
+                &mut self.pop,
+                world,
+                self.world_seed,
+                season,
+                window,
+                lane,
+                week,
+                Some(event.day),
+            );
+            if !opening {
+                run_academy_investment_pass(world);
+            }
+            for (i, club) in world.clubs.iter().enumerate() {
+                self.club_budgets[i] = club.budget;
+                self.academy_boosts[i] = club.academy_boost;
+            }
+            if let Some(cal) = calendar {
+                self.pop.apply_fixture_dates(cal, season);
+            }
+            self.market_events += 1;
+        }
     }
 }

@@ -43,8 +43,8 @@ fn setup_state() -> WorldState {
 
     let choices = CreationChoices {
         name: "Round-Trip Sam".into(),
-        primary_position: PrimaryPosition::ST,
         primary_role: None,
+        primary_position: PrimaryPosition::ST,
         nationality: "England".to_string(),
         club: world.clubs[pc_club_id].name.clone(),
     };
@@ -283,7 +283,9 @@ fn old_v7_save_without_lifestyle_score_defaults_to_balanced() {
     let state = setup_state();
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
     let restored = to_world_state(&data, &test_world());
     // setup_state() never touches lifestyle, so the score defaults to 0 = Balanced.
     assert_eq!(restored.pc_lifestyle_score, Fixed::ZERO);
@@ -300,7 +302,9 @@ fn old_v8_save_without_pantheon_signals_defaults_to_zero() {
     let state = setup_state();
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
 
     let full_path =
         std::env::temp_dir().join(format!("goat_save_v9_full_{}.gsav", std::process::id()));
@@ -445,7 +449,9 @@ fn old_v10_save_with_zero_suspension_scalar_migrates_to_an_empty_ledger() {
     let state = setup_state();
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
 
     let path = std::env::temp_dir().join(format!(
         "goat_save_v11_zero_suspension_{}.gsav",
@@ -504,6 +510,8 @@ fn old_v11_save_without_club_budgets_defaults_to_empty() {
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
     let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
     data.club_budgets = vec![100, 200, 300];
 
     let full_path =
@@ -588,6 +596,8 @@ fn old_v12_save_without_academy_boosts_defaults_to_empty() {
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
     let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
     data.academy_boosts = vec![5, 10, 15];
 
     let full_path =
@@ -656,7 +666,9 @@ fn old_v13_save_without_managers_defaults_to_empty() {
 
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
 
     let full_path =
         std::env::temp_dir().join(format!("goat_save_v13_full2_{}.gsav", std::process::id()));
@@ -845,7 +857,9 @@ fn old_v14_save_without_assists_defaults_to_zero() {
     state.pc_career_assists = 42;
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
 
     let full_path =
         std::env::temp_dir().join(format!("goat_save_v15_full_{}.gsav", std::process::id()));
@@ -904,7 +918,9 @@ fn old_v15_save_without_decisive_moments_defaults_to_zero() {
     state.pc_season_decisive_moments = 5;
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
 
     let full_path =
         std::env::temp_dir().join(format!("goat_save_v16_full_{}.gsav", std::process::id()));
@@ -962,7 +978,9 @@ fn old_v16_save_without_clutch_index_defaults_to_zero() {
     state.pc_career_clutch_index = 17;
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
 
     let full_path =
         std::env::temp_dir().join(format!("goat_save_v17_full_{}.gsav", std::process::id()));
@@ -1024,7 +1042,9 @@ fn old_v17_save_without_membership_defaults_to_genesis_static() {
     state.pc_nation_membership = (0..60).collect();
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
 
     let full_path =
         std::env::temp_dir().join(format!("goat_save_v18_full_{}.gsav", std::process::id()));
@@ -1080,7 +1100,9 @@ fn old_v18_save_without_career_base_year_defaults_to_2025() {
     state.career_base_year = 2031;
     let pc_id = state.pc_player_id.unwrap();
     let view = state.players.snapshot(pc_id);
-    let data = from_world_state(&state, &view);
+    let mut data = from_world_state(&state, &view);
+    // Historical layout fixture predates the v22 history extension.
+    data.pc_development_history = Default::default();
 
     let full_path =
         std::env::temp_dir().join(format!("goat_save_v19_full_{}.gsav", std::process::id()));
@@ -1170,6 +1192,53 @@ fn current_save_roundtrips_through_guarded_from_bytes() {
 }
 
 #[test]
+fn v30_orbit_credits_load_without_fixture_metadata() {
+    use goat_core::state::{NpcMatchCredit, OrbitMatchRecord};
+    use goat_save::save::{from_bytes, to_bytes};
+
+    let mut state = setup_state();
+    let fixture = (0xA1B2_C3D4_E5F6_0718u64, 319u32);
+    let record = OrbitMatchRecord {
+        fixture: Some(fixture),
+        season: 1,
+        round: 12,
+        div: 3,
+        credits: vec![NpcMatchCredit {
+            pop_idx: 42,
+            goals: 1,
+            assists: 0,
+            result: 1,
+        }],
+    };
+    state.orbit_records.push(record.clone());
+    let data = from_world_state(&state, &state.players.snapshot(state.pc_player_id.unwrap()));
+    let mut bytes = to_bytes(&data);
+    assert_eq!(
+        from_bytes(&bytes).unwrap().orbit_records,
+        std::slice::from_ref(&record)
+    );
+
+    // Reconstruct v30 by removing this record's v31-only tag and payload.
+    let mut metadata = vec![1];
+    metadata.extend_from_slice(&fixture.0.to_le_bytes());
+    metadata.extend_from_slice(&fixture.1.to_le_bytes());
+    let offset = bytes
+        .windows(metadata.len())
+        .position(|w| w == metadata)
+        .unwrap();
+    bytes.drain(offset..offset + metadata.len());
+    bytes[4..8].copy_from_slice(&30u32.to_le_bytes());
+    let loaded = from_bytes(&bytes).unwrap();
+    assert_eq!(
+        loaded.orbit_records,
+        [OrbitMatchRecord {
+            fixture: None,
+            ..record
+        }]
+    );
+}
+
+#[test]
 fn save_load_restores_manager_relation_v11() {
     // Full byte path for the v21 manager trust/favor fields (PA2 M1.5).
     let mut state = setup_state();
@@ -1195,7 +1264,642 @@ fn save_load_restores_manager_relation_v11() {
 }
 
 #[test]
-fn season_banking_status_survives_save_and_v21_migration() {
+fn development_history_roundtrips_and_continues_identically() {
+    use goat_save::save::{from_bytes, to_bytes};
+    let mut state = setup_state();
+    state = reduce(
+        state,
+        Intent::ApplyMatchResult {
+            familiarity_xp: [Fixed::ZERO; NUM_ROLES],
+            energy_cost: Fixed::from_int(15),
+            injury_weeks: Some(3),
+        },
+        &mut GoatRng::new(71),
+    );
+    let view = state.players.snapshot(state.pc_player_id.unwrap());
+    let bytes = to_bytes(&from_world_state(&state, &view));
+    let data = from_bytes(&bytes).unwrap();
+    let restored = to_world_state(&data, &test_world());
+    assert!(!state.pc_development_history.weeks.is_empty());
+    assert_eq!(
+        restored.pc_development_history,
+        state.pc_development_history
+    );
+    assert_eq!(restored.pc_development_history.matches.len(), 1);
+    let a = reduce(
+        state,
+        Intent::StartSeason { fixtures: vec![] },
+        &mut GoatRng::new(93),
+    );
+    let b = reduce(
+        restored,
+        Intent::StartSeason { fixtures: vec![] },
+        &mut GoatRng::new(93),
+    );
+    assert_eq!(a.pc_development_history, b.pc_development_history);
+    assert_eq!(a.players.snapshot(0).current, b.players.snapshot(0).current);
+}
+
+#[test]
+fn malformed_history_counts_and_truncation_are_rejected() {
+    use goat_save::save::{from_bytes, to_bytes};
+    let state = setup_state();
+    let view = state.players.snapshot(state.pc_player_id.unwrap());
+    let bytes = to_bytes(&from_world_state(&state, &view));
+    let marker = 0x4853_5459u32.to_le_bytes();
+    let offset = bytes.windows(4).rposition(|w| w == marker).unwrap();
+    let mut corrupt = bytes.clone();
+    corrupt[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(from_bytes(&corrupt).is_err());
+    for end in offset + 4..bytes.len() {
+        assert!(from_bytes(&bytes[..end]).is_err(), "end={end}");
+    }
+}
+
+#[test]
+fn history_storage_stays_small_for_twenty_years() {
+    use goat_core::history::{DevelopmentHistory, MatchWorkload, TrainingWeek};
+    use goat_save::save::to_bytes;
+    let state = setup_state();
+    let view = state.players.snapshot(state.pc_player_id.unwrap());
+    let mut data = from_world_state(&state, &view);
+    data.pc_development_history = DevelopmentHistory::default();
+    let baseline = to_bytes(&data).len();
+    for week in 0..20 * 52 {
+        data.pc_development_history.weeks.push(TrainingWeek {
+            epoch_day: week * 7,
+            age_weeks: 16 * 52 + week,
+            focus_mask: 1,
+            requested_intensity: 1,
+            effective_intensity: 1,
+            facilities: Fixed::ONE,
+            energy_before: Fixed::from_int(75),
+            energy_after: Fixed::from_int(75),
+            injury_before: 0,
+            injury_after: 0,
+            total_attribute_delta: Fixed::ZERO,
+        });
+        data.pc_development_history.matches.push(MatchWorkload {
+            epoch_day: week * 7,
+            energy_before: Fixed::from_int(90),
+            energy_after: Fixed::from_int(75),
+            energy_cost: Fixed::from_int(15),
+            injury_before: 0,
+            injury_after: 0,
+        });
+    }
+    assert_eq!(to_bytes(&data).len() - baseline, 16 + 1040 * (38 + 24));
+}
+
+#[test]
+fn dated_npc_minutes_survive_bytes_and_reject_bad_counts() {
+    use goat_core::history::NpcMatchLoad;
+    use goat_save::save::{from_bytes, to_bytes};
+    let mut state = setup_state();
+    let load = NpcMatchLoad {
+        competition_id: 1,
+        pop_idx: 7,
+        fixture_id: 99,
+        epoch_day: 54,
+        minutes: 23,
+    };
+    state = reduce(
+        state,
+        Intent::RecordNpcMatchLoads {
+            loads: vec![load, load],
+        },
+        &mut GoatRng::new(1),
+    );
+    assert_eq!(state.npc_match_loads, vec![load]);
+    let view = state.players.snapshot(state.pc_player_id.unwrap());
+    let bytes = to_bytes(&from_world_state(&state, &view));
+    let data = from_bytes(&bytes).unwrap();
+    assert_eq!(
+        to_world_state(&data, &test_world()).npc_match_loads,
+        vec![load]
+    );
+    let mut retained = goat_world::session::SimulationSession::new();
+    let before = retained
+        .population(
+            state.world_seed,
+            state.season_number,
+            &state.orbit_records,
+            &state.npc_match_loads,
+        )
+        .training_history(7, 0, 12);
+    let mut resumed = goat_world::session::SimulationSession::new();
+    let after = resumed
+        .population(
+            data.world_seed,
+            data.season_number,
+            &data.orbit_records,
+            &data.npc_match_loads,
+        )
+        .training_history(7, 0, 12);
+    assert_eq!(before, after);
+    let offset = bytes
+        .windows(4)
+        .rposition(|w| w == 0x4E4C_4F44u32.to_le_bytes())
+        .unwrap();
+    let mut bad = bytes.clone();
+    bad[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(from_bytes(&bad).is_err());
+    for end in offset + 4..bytes.len() {
+        assert!(from_bytes(&bytes[..end]).is_err());
+    }
+}
+
+#[test]
+fn dated_calendar_partial_week_and_rescheduled_fixture_survive_save() {
+    use goat_save::save::{from_bytes, to_bytes};
+    let mut state = setup_state();
+    state.dated_calendar = true;
+    state.career_base_year = 2023;
+    let c = goat_core::chronology::Chronology::new(2023);
+    let target = c.frame(1).next_preparation_start + 2;
+    state = reduce(
+        state,
+        Intent::AdvanceToDate {
+            epoch_day: target,
+            train: false,
+        },
+        &mut GoatRng::new(0),
+    );
+    state = reduce(
+        state,
+        Intent::StartSeason { fixtures: vec![] },
+        &mut GoatRng::new(0),
+    );
+    let temp = from_world_state(&state, &state.pc_display_view());
+    state = to_world_state(&temp, &test_world());
+    assert!(!state.pc_season_fixtures.is_empty());
+    state.pc_season_fixtures[0].scheduled_day += 3;
+    state
+        .pc_played_fixture_ids
+        .push(state.pc_season_fixtures[3].id);
+    state.season_round = 1;
+    let data = from_bytes(&to_bytes(&from_world_state(
+        &state,
+        &state.pc_display_view(),
+    )))
+    .unwrap();
+    let mut restored = to_world_state(&data, &test_world());
+    assert!(restored.dated_calendar);
+    assert_eq!(restored.pc_played_fixture_ids, state.pc_played_fixture_ids);
+    assert_eq!(restored.pc_epoch_day, target);
+    assert_eq!(
+        restored.pc_season_fixtures[0].scheduled_day,
+        state.pc_season_fixtures[0].scheduled_day
+    );
+    assert_eq!(
+        restored
+            .players
+            .get_age_weeks(restored.pc_player_id.unwrap()),
+        state.players.get_age_weeks(state.pc_player_id.unwrap())
+    );
+    let next = target + 7;
+    let original = reduce(
+        state,
+        Intent::AdvanceToDate {
+            epoch_day: next,
+            train: true,
+        },
+        &mut GoatRng::new(13),
+    );
+    restored = reduce(
+        restored,
+        Intent::AdvanceToDate {
+            epoch_day: next,
+            train: true,
+        },
+        &mut GoatRng::new(13),
+    );
+    assert_eq!(
+        restored.pc_development_history,
+        original.pc_development_history
+    );
+    assert_eq!(
+        restored.pc_display_view().current,
+        original.pc_display_view().current
+    );
+}
+
+#[test]
+fn deep_scope_scores_and_sorted_journals_resume_without_rerolling() {
+    use goat_save::save::{from_bytes, to_bytes};
+    use goat_world::session::SimulationSession;
+    let world = test_world();
+    let mut s = setup_state();
+    s.dated_calendar = true;
+    s.career_base_year = 2023;
+    let c = s.chronology().unwrap();
+    let mut warm = SimulationSession::new();
+    s = warm.advance_deep(s, &world);
+    s = reduce(
+        s,
+        Intent::AdvanceToDate {
+            epoch_day: goat_world::calendar::dated_fixture_day(c, 1, 0),
+            train: false,
+        },
+        &mut GoatRng::new(0),
+    );
+    s = warm.advance_deep(s, &world);
+    let view = s.players.snapshot(s.pc_player_id.unwrap());
+    let data = from_world_state(&s, &view);
+    let bytes = to_bytes(&data);
+    let parsed = from_bytes(&bytes).unwrap();
+    assert_eq!(parsed.deep_scopes, s.deep_scopes);
+    assert_eq!(parsed.deep_results, s.deep_results);
+    let mut resumed = to_world_state(&parsed, &world);
+    let mut cold = SimulationSession::new();
+    resumed = cold.advance_deep(resumed, &world);
+    assert_eq!(resumed.deep_results, s.deep_results);
+    let next = goat_world::calendar::dated_fixture_day(c, 1, 1);
+    s = reduce(
+        s,
+        Intent::AdvanceToDate {
+            epoch_day: next,
+            train: false,
+        },
+        &mut GoatRng::new(1),
+    );
+    resumed = reduce(
+        resumed,
+        Intent::AdvanceToDate {
+            epoch_day: next,
+            train: false,
+        },
+        &mut GoatRng::new(1),
+    );
+    s = warm.advance_deep(s, &world);
+    resumed = cold.advance_deep(resumed, &world);
+    assert_eq!(resumed.deep_results, s.deep_results);
+    assert_eq!(resumed.deep_scopes, s.deep_scopes);
+    assert_eq!(resumed.orbit_records, s.orbit_records);
+    assert_eq!(resumed.npc_match_loads, s.npc_match_loads);
+    assert_eq!(
+        warm.population_deep(&s).career_fingerprint(),
+        cold.population_deep(&resumed).career_fingerprint()
+    );
+    let idx = s.npc_match_loads[0].pop_idx as usize;
+    let week = next / 7 + 1;
+    assert_eq!(
+        warm.population_deep(&s).current_ovr(idx, week),
+        cold.population_deep(&resumed).current_ovr(idx, week)
+    );
+    assert_eq!(
+        warm.population_deep(&s).energy_at(idx, week),
+        cold.population_deep(&resumed).energy_at(idx, week)
+    );
+    assert_eq!(warm.rebuild_count(), 1);
+    // Duplicate fixture identities must be rejected by the save parser.
+    let mut invalid = parsed.clone();
+    invalid.deep_results.push(invalid.deep_results[0]);
+    assert!(from_bytes(&to_bytes(&invalid)).is_err());
+}
+
+#[test]
+fn compact_journal_preserves_multi_season_health_and_future_replay() {
+    use goat_core::history::NpcMatchLoad;
+    use goat_save::save::{from_bytes, to_bytes};
+    let mut state = setup_state();
+    state.dated_calendar = true;
+    state.career_base_year = 2023;
+    state.season_number = 3;
+    state.pc_epoch_day = 735;
+    let id = state.pc_player_id.unwrap();
+    state.players.set_injury_weeks(id, 4);
+    state.pc_injury_return_week = Some(102);
+    // Match the save fixture to its deterministic age clock.
+    state
+        .players
+        .set_age_weeks(id, goat_core::tuning::START_AGE_WEEKS + 105);
+    for fixture in 0..120u32 {
+        for player in 0..50u32 {
+            state.npc_match_loads.push(NpcMatchLoad {
+                competition_id: if fixture % 5 == 0 { 6 } else { 1 },
+                fixture_id: fixture as u64 + 100,
+                epoch_day: fixture * 6,
+                pop_idx: player,
+                minutes: if player % 3 == 0 { 0 } else { 90 },
+            });
+        }
+    }
+    state
+        .orbit_records
+        .push(goat_core::state::OrbitMatchRecord {
+            fixture: None,
+            season: 1,
+            round: 0,
+            div: 1,
+            credits: (1..50)
+                .filter(|idx| idx % 3 != 0)
+                .map(|pop_idx| goat_core::state::NpcMatchCredit {
+                    pop_idx,
+                    goals: u8::from(pop_idx == 7),
+                    assists: u8::from(pop_idx == 8),
+                    result: 1,
+                })
+                .collect(),
+        });
+    let view = state.players.snapshot(id);
+    let mut baseline = from_world_state(&state, &view);
+    baseline.npc_match_loads.clear();
+    let base_size = to_bytes(&baseline).len();
+    let bytes = to_bytes(&from_world_state(&state, &view));
+    assert!(bytes.len() - base_size < state.npc_match_loads.len() * 8);
+    let loaded = from_bytes(&bytes).unwrap();
+    let mut resumed = to_world_state(&loaded, &test_world());
+    assert_eq!(resumed.npc_match_loads, state.npc_match_loads);
+    assert_eq!(resumed.orbit_records, state.orbit_records);
+    assert_eq!(resumed.pc_medical_status(), state.pc_medical_status());
+    let mut live = goat_world::session::SimulationSession::new();
+    let mut cold = goat_world::session::SimulationSession::new();
+    assert_eq!(
+        live.population_deep(&state).career_fingerprint(),
+        cold.population_deep(&resumed).career_fingerprint()
+    );
+    for idx in [0, 7, 49] {
+        assert_eq!(
+            live.population_deep(&state).training_history(idx, 0, 105),
+            cold.population_deep(&resumed).training_history(idx, 0, 105)
+        );
+        assert_eq!(
+            live.population_deep(&state).medical_status(idx, 105),
+            cold.population_deep(&resumed).medical_status(idx, 105)
+        );
+    }
+    let end = state.pc_epoch_day + 35;
+    let mut rng_a = GoatRng::new(77);
+    let mut rng_b = GoatRng::new(77);
+    state = reduce(
+        state,
+        Intent::AdvanceToDate {
+            epoch_day: end,
+            train: false,
+        },
+        &mut rng_a,
+    );
+    resumed = reduce(
+        resumed,
+        Intent::AdvanceToDate {
+            epoch_day: end,
+            train: false,
+        },
+        &mut rng_b,
+    );
+    assert_eq!(state.pc_medical_status(), resumed.pc_medical_status());
+    assert_eq!(state.pc_development_history, resumed.pc_development_history);
+    assert_eq!(state.players.get_injury_weeks(id), 0);
+}
+
+#[test]
+fn v25_workload_layout_can_be_read_without_silently_accepting_old_simulation() {
+    use goat_save::save::{from_bytes, to_bytes};
+    let state = setup_state();
+    let mut data = from_world_state(&state, &state.players.snapshot(state.pc_player_id.unwrap()));
+    let load = goat_core::history::NpcMatchLoad {
+        competition_id: 1,
+        fixture_id: 99,
+        epoch_day: 20,
+        pop_idx: 7,
+        minutes: 0,
+    };
+    data.npc_match_loads.push(load);
+    let mut bytes = to_bytes(&data);
+    let start = bytes
+        .windows(4)
+        .rposition(|w| w == 0x4E4C_4F44u32.to_le_bytes())
+        .unwrap();
+    bytes.truncate(start + 4);
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&load.competition_id.to_le_bytes());
+    bytes.extend_from_slice(&load.pop_idx.to_le_bytes());
+    bytes.extend_from_slice(&load.fixture_id.to_le_bytes());
+    bytes.extend_from_slice(&load.epoch_day.to_le_bytes());
+    bytes.extend_from_slice(&(load.minutes as u32).to_le_bytes());
+    bytes.extend_from_slice(&11u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&25u32.to_le_bytes());
+    assert_eq!(
+        from_bytes_layout_only(&bytes).unwrap().npc_match_loads,
+        vec![load]
+    );
+    assert!(matches!(
+        from_bytes(&bytes),
+        Err(goat_save::SaveError::SimVersionMismatch { .. })
+    ));
+}
+
+#[test]
+fn reactive_npc_cards_save_and_next_fixture_are_exact_after_loading() {
+    use goat_save::save::{from_bytes, to_bytes};
+    let world = test_world();
+    let mut state = setup_state();
+    state.dated_calendar = true;
+    state.realistic_npc = true;
+    state.career_base_year = 2023;
+    let calendar = state.chronology().unwrap();
+    state.pc_epoch_day = goat_world::calendar::dated_fixture_day(calendar, 1, 0);
+    let mut warm = goat_world::session::SimulationSession::new();
+    state = warm.advance_deep(state, &world);
+    assert!(!state.npc_cards.is_empty());
+    let bytes = to_bytes(&from_world_state(
+        &state,
+        &state.players.snapshot(state.pc_player_id.unwrap()),
+    ));
+    let mut loaded = to_world_state(&from_bytes(&bytes).unwrap(), &world);
+    assert!(loaded.realistic_npc);
+    assert_eq!(loaded.npc_cards, state.npc_cards);
+    let mut cold = goat_world::session::SimulationSession::new();
+    state.pc_epoch_day = goat_world::calendar::dated_fixture_day(calendar, 1, 1);
+    loaded.pc_epoch_day = state.pc_epoch_day;
+    state = warm.advance_deep(state, &world);
+    loaded = cold.advance_deep(loaded, &world);
+    assert_eq!(state.deep_results, loaded.deep_results);
+    assert_eq!(state.npc_cards, loaded.npc_cards);
+    assert_eq!(state.npc_match_loads, loaded.npc_match_loads);
+    assert_eq!(state.orbit_records, loaded.orbit_records);
+    assert_eq!(
+        warm.population_deep(&state).career_fingerprint(),
+        cold.population_deep(&loaded).career_fingerprint()
+    );
+    let offset = bytes
+        .windows(4)
+        .rposition(|w| w == 0x4E50_4344u32.to_le_bytes())
+        .unwrap();
+    let mut bad = bytes.clone();
+    bad[offset + 5..offset + 9].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(from_bytes(&bad).is_err());
+    let mut bad = bytes.clone();
+    bad[offset + 4] = 2;
+    assert!(from_bytes(&bad).is_err());
+    let mut bad = bytes.clone();
+    bad[offset + 9 + 25] = 3;
+    assert!(from_bytes(&bad).is_err());
+    let mut duplicate = bytes.clone();
+    let first = duplicate[offset + 9..offset + 35].to_vec();
+    duplicate[offset + 35..offset + 61].copy_from_slice(&first);
+    assert!(from_bytes(&duplicate).is_err());
+    let mut reordered = bytes.clone();
+    let second = reordered[offset + 35..offset + 61].to_vec();
+    reordered[offset + 9..offset + 35].copy_from_slice(&second);
+    reordered[offset + 35..offset + 61].copy_from_slice(&first);
+    assert!(from_bytes(&reordered).is_err());
+    for end in offset + 4..bytes.len() {
+        assert!(from_bytes(&bytes[..end]).is_err());
+    }
+}
+
+#[test]
+fn local_resume_checkpoint_roundtrips_and_replays_next_fixture() {
+    use goat_save::save::{from_bytes, from_world_state_with_session, session_from_save, to_bytes};
+    let world = test_world();
+    let mut state = setup_state();
+    state.dated_calendar = true;
+    state.realistic_npc = true;
+    state.career_base_year = 2023;
+    state.pc_epoch_day = goat_world::calendar::dated_fixture_day(state.chronology().unwrap(), 1, 0);
+    let mut warm = goat_world::session::SimulationSession::new();
+    state = warm.advance_deep(state, &world);
+    let data = from_world_state_with_session(
+        &state,
+        &state.players.snapshot(state.pc_player_id.unwrap()),
+        &mut warm,
+    );
+    assert!(!data.resume_checkpoint.is_empty());
+    let bytes = to_bytes(&data);
+    let decoded = from_bytes(&bytes).unwrap();
+    assert_eq!(data.resume_checkpoint, decoded.resume_checkpoint);
+    let mut loaded = to_world_state(&decoded, &world);
+    let mut resumed = session_from_save(&decoded, &loaded);
+    assert_eq!(resumed.rebuild_count(), 0);
+    assert_eq!(
+        warm.population_deep(&state).fingerprint(),
+        resumed.population_deep(&loaded).fingerprint()
+    );
+    assert_eq!(resumed.rebuild_count(), 0);
+    state.pc_epoch_day = goat_world::calendar::dated_fixture_day(state.chronology().unwrap(), 1, 1);
+    loaded.pc_epoch_day = state.pc_epoch_day;
+    state = warm.advance_deep(state, &world);
+    loaded = resumed.advance_deep(loaded, &world);
+    assert_eq!(state.deep_results, loaded.deep_results);
+    assert_eq!(state.npc_match_loads, loaded.npc_match_loads);
+    assert_eq!(state.npc_cards, loaded.npc_cards);
+    assert_eq!(state.orbit_records, loaded.orbit_records);
+    let mut corrupted = decoded.clone();
+    let end = corrupted.resume_checkpoint.len() - 1;
+    corrupted.resume_checkpoint[end] ^= 1;
+    let valid_state = to_world_state(&decoded, &world);
+    let mut fallback = session_from_save(&corrupted, &valid_state);
+    assert_eq!(
+        fallback.population_deep(&valid_state).career_fingerprint(),
+        warm.population_deep(&valid_state).career_fingerprint()
+    );
+    assert_eq!(fallback.rebuild_count(), 1);
+    let offset = bytes
+        .windows(4)
+        .rposition(|w| w == 0x4350_4B54u32.to_le_bytes())
+        .unwrap();
+    let mut bad = bytes.clone();
+    bad[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(from_bytes(&bad).is_err());
+    for end in [offset + 4, offset + 8, bytes.len() - 1] {
+        assert!(from_bytes(&bytes[..end]).is_err());
+    }
+}
+#[test]
+fn layout_27_without_checkpoint_remains_compatible_with_same_simulation() {
+    assert_eq!(goat_save::save::SIM_VERSION, goat_world::checkpoint::MODEL);
+    use goat_save::save::{from_bytes, to_bytes};
+    let state = setup_state();
+    let mut bytes = to_bytes(&from_world_state(
+        &state,
+        &state.players.snapshot(state.pc_player_id.unwrap()),
+    ));
+    bytes[4..8].copy_from_slice(&27u32.to_le_bytes());
+    let data = from_bytes(&bytes).unwrap();
+    assert!(data.resume_checkpoint.is_empty());
+}
+
+#[test]
+fn atomic_save_replaces_complete_file_and_cleans_failed_rename() {
+    let dir = std::env::temp_dir().join(format!("goat_atomic_save_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut state = WorldState::new();
+    let view = goat_core::player::PlayerView::default();
+    let path = dir.join("career.gsav");
+    save_to_file(&from_world_state(&state, &view), &path).unwrap();
+    state.world_seed = 9876;
+    save_to_file(&from_world_state(&state, &view), &path).unwrap();
+    assert_eq!(load_from_file(&path).unwrap().world_seed, 9876);
+    let occupied = dir.join("occupied");
+    std::fs::create_dir_all(&occupied).unwrap();
+    let marker = occupied.join("preserve");
+    std::fs::write(&marker, b"existing").unwrap();
+    assert!(save_to_file(&from_world_state(&state, &view), &occupied).is_err());
+    assert_eq!(std::fs::read(&marker).unwrap(), b"existing");
+    assert!(std::fs::read_dir(&dir).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sim13_legacy_remains_readable_but_cannot_claim_dated_competitions() {
+    let state = setup_state();
+    let mut bytes = goat_save::save::to_bytes(&from_world_state(&state, &state.pc_display_view()));
+    let trailer = bytes.len() - 4;
+    bytes[trailer..].copy_from_slice(&13u32.to_le_bytes());
+    assert!(goat_save::save::from_bytes(&bytes).is_ok());
+    bytes[trailer..].copy_from_slice(&12u32.to_le_bytes());
+    assert!(goat_save::save::from_bytes(&bytes).is_err());
+    let mut existing = state;
+    existing.dated_calendar = true;
+    let existing = reduce(
+        existing,
+        Intent::EnableDatedCompetitions,
+        &mut GoatRng::new(0),
+    );
+    assert!(existing.competition_calendar.is_none());
+    let mut dated = WorldState::new();
+    dated.dated_calendar = true;
+    dated.career_base_year = 2023;
+    dated.pc_player_id = Some(dated.players.push(Default::default()));
+    dated = reduce(dated, Intent::EnableDatedCompetitions, &mut GoatRng::new(0));
+    assert!(dated.competition_calendar.is_some());
+    let mut bytes = goat_save::save::to_bytes(&from_world_state(&dated, &dated.pc_display_view()));
+    let trailer = bytes.len() - 4;
+    bytes[trailer..].copy_from_slice(&13u32.to_le_bytes());
+    assert!(goat_save::save::from_bytes(&bytes).is_err());
+}
+
+#[test]
+fn sim14_dated_layout29_migrates_without_enabling_dated_market() {
+    let mut state = WorldState::new();
+    state.world_seed = 42;
+    state.dated_calendar = true;
+    state.career_base_year = 2023;
+    state.season_number = 1;
+    state.pc_player_id = Some(state.players.push(Default::default()));
+    state.competition_calendar = Some(Default::default());
+    let mut bytes = goat_save::save::to_bytes(&from_world_state(&state, &state.pc_display_view()));
+    let tag = 0x434F_4D50u32.to_le_bytes();
+    let pos = bytes.windows(4).rposition(|w| w == tag).unwrap();
+    let count = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+    // Layout29 ends at pc_played_fixture_ids; layout30 adds flag/list/optional end.
+    bytes.drain(pos + 8 + count - 6..pos + 8 + count);
+    bytes[pos + 4..pos + 8].copy_from_slice(&((count - 6) as u32).to_le_bytes());
+    bytes[4..8].copy_from_slice(&29u32.to_le_bytes());
+    let trailer = bytes.len() - 4;
+    bytes[trailer..].copy_from_slice(&14u32.to_le_bytes());
+    let loaded = goat_save::save::from_bytes(&bytes).unwrap();
+    assert_eq!(loaded.competition_calendar, state.competition_calendar);
+    assert!(!loaded.competition_calendar.unwrap().market_enabled);
+}
+#[test]
+fn season_banking_status_survives_save_and_v31_migration() {
     use goat_save::save::{from_bytes, to_bytes};
 
     let mut state = setup_state();
@@ -1212,13 +1916,13 @@ fn season_banking_status_survives_save_and_v21_migration() {
     assert!(current.pc_season_banked);
     assert!(!current.pc_retired);
 
-    // v21 has the same byte layout, but used only a 0/1 retirement byte.
+    // v31 has the same byte layout, but used only a 0/1 retirement byte.
     state.pc_season_banked = false;
     bytes = to_bytes(&from_world_state(
         &state,
         &state.players.snapshot(state.pc_player_id.unwrap()),
     ));
-    bytes[4..8].copy_from_slice(&21u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&31u32.to_le_bytes());
     let legacy = from_bytes(&bytes).unwrap();
     let restored = to_world_state(&legacy, &test_world());
     let retired = reduce(restored, Intent::Retire, &mut GoatRng::new(0));
