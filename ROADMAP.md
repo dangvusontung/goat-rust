@@ -3,7 +3,7 @@
 Latest core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
 NPC transfers run in summer/winter windows, academy entry is July 1, and dated
 registration/contracts survive replay and save/load. PC acceptance validates the
-live club/league and refreshes ranked deep scope. Layout 31 / checkpoint format 4.
+live club/league and refreshes ranked deep scope. Layout 32 / checkpoint format 4.
 Milestones 4–5 are implemented within documented baseline policies; NPC expiry
 still automatically renews. Capacity/mobile measurements are milestone 6.
 Fresh TUI test careers use `--dated-competitions`; migrated SIM14 dated careers

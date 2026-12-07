@@ -18,6 +18,7 @@ fn base_state() -> WorldState {
     let choices = CreationChoices {
         name: "Test Legend".into(),
         primary_position: PrimaryPosition::ST,
+        primary_role: None,
         nationality: "England".to_string(),
         club: "Burnley".to_string(),
     };
@@ -369,6 +370,13 @@ fn season_end_legacy_folds_standout_and_transfer_counters() {
         "season 1 transfer requests fold in"
     );
 
+    s = reduce(
+        s,
+        Intent::StartSeason {
+            fixtures: Vec::new(),
+        },
+        &mut GoatRng::new(0),
+    );
     s = apply_season_end_legacy(s, 3, 1);
     assert_eq!(
         s.pc_career_standout_matches, 8,
@@ -422,6 +430,13 @@ fn season_end_legacy_folds_national_tournament_wins() {
     );
     assert_eq!(s.pc_career_continental_championships_won, 0);
 
+    s = reduce(
+        s,
+        Intent::StartSeason {
+            fixtures: Vec::new(),
+        },
+        &mut GoatRng::new(0),
+    );
     s = apply(s, 0, 1);
     assert_eq!(
         s.pc_career_world_cups_won, 1,
@@ -450,6 +465,14 @@ fn season_end_legacy_best_ovr_is_a_running_max() {
         "peak OVR should be recorded from a high-attribute player"
     );
 
+    // Open another season before its career checkpoint.
+    s = reduce(
+        s,
+        Intent::StartSeason {
+            fixtures: Vec::new(),
+        },
+        &mut GoatRng::new(0),
+    );
     // Now drop every attribute — a lower current OVR must not decrease the recorded peak.
     for a in 0..NUM_ATTRS {
         s.players.set_current(pc_id, a, Fixed::from_int(5));

@@ -33,6 +33,7 @@ fn neutral_profile() -> TacticalProfile {
 
 fn setup_with_opp_strength(opp_attr: i32) -> MatchSetup {
     let c = CreationChoices {
+        primary_role: None,
         name: "Test".into(),
         primary_position: PrimaryPosition::ST,
         nationality: "Brazilian".to_string(),

@@ -40,7 +40,14 @@ const LIFESTYLE_PRO: u8 = 0;
 
 /// Scripted run: new game, set a routine, then train + play `n` rounds.
 fn script_rounds(seed: u64, n: u32) -> (api::GoatGameState, Vec<api::MatchResultDto>) {
-    api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, seed, LIFESTYLE_PRO);
+    api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        seed,
+        LIFESTYLE_PRO,
+        None,
+    );
     let mut snap = api::set_routine(vec![0, 1, 2], 1);
     let mut results = Vec::new();
     for _ in 0..n {
@@ -75,8 +82,9 @@ fn assert_snapshot_invariants(s: &api::GoatGameState, ctx: &str) {
         s.rounds_per_season
     );
     // NB: career_goals / career_matches are banked only at season end
-    // (Intent::ApplySeasonEndLegacy) — mid-season they EXCLUDE the running
-    // season, so `career >= season` does not hold here. UI must show
+    // (Intent::ApplySeasonEndLegacy) or at retirement (Intent::Retire folds the
+    // running season before setting pc_retired) — mid-season they EXCLUDE the
+    // running season, so `career >= season` does not hold here. UI must show
     // career + season for live career totals.
 }
 
@@ -85,7 +93,14 @@ fn assert_snapshot_invariants(s: &api::GoatGameState, ctx: &str) {
 #[test]
 fn new_game_snapshot_is_sane() {
     let _g = serial();
-    let s = api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    let s = api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
 
     assert!(api::has_active_game());
     assert_eq!(s.player_name, NAME);
@@ -187,6 +202,14 @@ fn direct_build_peers(world_seed: u64, nationality: &str) -> Vec<PeerState> {
 
 /// Same intent sequence `new_game` performs, applied via direct reduce.
 fn direct_new_game(seed: u64, club_id: usize) -> WorldState {
+    direct_new_game_with_role(seed, club_id, None)
+}
+
+fn direct_new_game_with_role(
+    seed: u64,
+    club_id: usize,
+    primary_role: Option<goat_core::roles::RoleId>,
+) -> WorldState {
     let world = WorldGenesis::generate(seed);
     let club = &world.clubs[club_id];
     let div_idx = world.club_league(club_id);
@@ -195,6 +218,7 @@ fn direct_new_game(seed: u64, club_id: usize) -> WorldState {
     let choices = CreationChoices {
         name: NAME.to_string(),
         primary_position: PrimaryPosition::ST,
+        primary_role,
         nationality: nationality.clone(),
         club: club.name.clone(),
     };
@@ -266,6 +290,46 @@ fn assert_bridge_matches_direct(snap: &api::GoatGameState, direct: &WorldState, 
     );
     assert_eq!(snap.savings, direct.pc_savings, "{ctx}: savings");
     assert_eq!(snap.injury_weeks, view.injury_weeks, "{ctx}: injury_weeks");
+    // Phase-10 economy/life fields (B.1).
+    assert_eq!(
+        snap.business_value, direct.pc_business_value,
+        "{ctx}: business_value"
+    );
+    assert_eq!(snap.bankrupt, direct.pc_bankrupt, "{ctx}: bankrupt");
+    assert_eq!(
+        snap.dev_invest_level, direct.pc_dev_invest_level,
+        "{ctx}: dev_invest_level"
+    );
+    assert_eq!(
+        snap.marketability, direct.pc_marketability,
+        "{ctx}: marketability"
+    );
+    assert_eq!(
+        snap.sponsor_tier, direct.pc_sponsor_tier,
+        "{ctx}: sponsor_tier"
+    );
+    assert_eq!(
+        snap.relationships,
+        direct.pc_relationships.to_vec(),
+        "{ctx}: relationships"
+    );
+    assert_eq!(
+        snap.character_rep, direct.pc_character_rep,
+        "{ctx}: character_rep"
+    );
+    // B.2 calendar surfacing.
+    assert_eq!(snap.epoch_day, direct.pc_epoch_day, "{ctx}: epoch_day");
+    let snap_fps: Vec<(u32, u8)> = snap
+        .last_flashpoints
+        .iter()
+        .map(|f| (f.day, f.window))
+        .collect();
+    let direct_fps: Vec<(u32, u8)> = direct
+        .last_week_flashpoints
+        .iter()
+        .map(|f| (f.day, f.window as u8))
+        .collect();
+    assert_eq!(snap_fps, direct_fps, "{ctx}: last_flashpoints");
 }
 
 #[test]
@@ -273,7 +337,14 @@ fn bridge_path_matches_direct_reduce() {
     let _g = serial();
 
     // Bridge path.
-    let bridge_snap = api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    let bridge_snap = api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
     // Direct path.
     let mut direct = direct_new_game(SEED, CLUB_ID as usize);
     assert_bridge_matches_direct(&bridge_snap, &direct, "after new_game");
@@ -299,16 +370,110 @@ fn bridge_path_matches_direct_reduce() {
     }
 }
 
+// ── 3b. Phase-10 economy/life actions (B.1) ──────────────────────────────────
+
+/// Every B.1 action fn driven through the bridge must produce the same state as
+/// the same intents applied via direct reduce — determinism survives the FFI
+/// boundary for the new surface too.
+#[test]
+fn bridge_phase10_actions_match_direct_reduce() {
+    let _g = serial();
+
+    let bridge_snap = api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
+    let mut direct = direct_new_game(SEED, CLUB_ID as usize);
+    assert_bridge_matches_direct(&bridge_snap, &direct, "after new_game");
+
+    // Dev investment + marketability + sponsor (eligible at 80).
+    let snap = api::set_dev_investment(2);
+    direct = reduce(
+        direct,
+        Intent::SetDevInvestment { level: 2 },
+        &mut GoatRng::new(0),
+    );
+    assert_bridge_matches_direct(&snap, &direct, "set_dev_investment");
+
+    let snap = api::set_marketability(80);
+    direct = reduce(
+        direct,
+        Intent::SetMarketability { value: 80 },
+        &mut GoatRng::new(0),
+    );
+    assert_bridge_matches_direct(&snap, &direct, "set_marketability");
+
+    let snap = api::sign_sponsor(2);
+    direct = reduce(
+        direct,
+        Intent::SignSponsor { tier: 2 },
+        &mut GoatRng::new(0),
+    );
+    assert_bridge_matches_direct(&snap, &direct, "sign_sponsor");
+
+    // Economy: settle a season bonus, then invest part of it into the business.
+    let snap = api::settle_season_economy(1_000);
+    direct = reduce(
+        direct,
+        Intent::SettleSeasonEconomy {
+            season_bonus: 1_000,
+        },
+        &mut GoatRng::new(0),
+    );
+    assert_bridge_matches_direct(&snap, &direct, "settle_season_economy");
+
+    let snap = api::invest_in_business(400);
+    direct = reduce(
+        direct,
+        Intent::InvestInBusiness { amount: 400 },
+        &mut GoatRng::new(0),
+    );
+    assert_bridge_matches_direct(&snap, &direct, "invest_in_business");
+
+    // Life event deep into rupture territory (triggers the scandal branch),
+    // then a contrite media response.
+    let snap = api::apply_life_event(1, -80);
+    direct = reduce(
+        direct,
+        Intent::ApplyLifeEvent {
+            thread: 1,
+            delta: -80,
+        },
+        &mut GoatRng::new(0),
+    );
+    assert_bridge_matches_direct(&snap, &direct, "apply_life_event");
+
+    let snap = api::respond_to_media(true);
+    direct = reduce(
+        direct,
+        Intent::RespondToMedia { contrite: true },
+        &mut GoatRng::new(0),
+    );
+    assert_bridge_matches_direct(&snap, &direct, "respond_to_media");
+}
+
 // ── 4. Full season + season-end lifecycle ────────────────────────────────────
 
 #[test]
 fn full_season_and_season_end_flow() {
     let _g = serial();
-    api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
     api::set_routine(vec![0, 1, 2], 1);
 
     let mut snap = api::get_state().expect("state after new_game");
     let rounds = snap.rounds_per_season;
+    assert_eq!(api::apply_season_end().career_seasons, snap.career_seasons);
     for round in 0..rounds {
         api::advance_week();
         let (s, _) = api::play_round(false);
@@ -397,7 +562,14 @@ fn save_load_roundtrip_preserves_snapshot() {
 #[test]
 fn interactive_match_completes_and_advances_round() {
     let _g = serial();
-    api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
     api::advance_week();
 
     let round_before = api::get_state().unwrap().season_round;
@@ -454,7 +626,14 @@ fn interactive_match_completes_and_advances_round() {
 #[test]
 fn calendar_shifts_with_played_rounds() {
     let _g = serial();
-    let s = api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    let s = api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
     assert_eq!(s.calendar_week, 7);
     assert_eq!(s.week_fixtures.len(), 1, "week 7 is a single-fixture week");
 
@@ -489,7 +668,14 @@ fn double_fixture_week_ticks_once() {
 
     // Untrained path: rounds 0..3 span calendar weeks 0–1 (week 1 has two
     // fixtures). Exactly 2 weeks may elapse.
-    api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
     let (s, _) = api::play_round(false); // round 0 → week 0 elapses
     assert_eq!((s.age_years, s.age_weeks_in_year), (16, 1));
     assert!(!s.week_training_done);
@@ -508,7 +694,14 @@ fn double_fixture_week_ticks_once() {
     assert!(!s.week_training_done, "a fresh week opens after the pair");
 
     // Trained path: a second training in the same week is a reducer-level no-op.
-    api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
     api::set_routine(vec![0, 1, 2], 1);
     api::advance_week(); // week 0 training
     api::play_round(false); // round 0
@@ -536,7 +729,7 @@ fn each_position_seeds_matching_family() {
     use goat_core::roles::{RoleId, ROLE_POSITION_FAMILY};
 
     for pos in 0u8..8 {
-        let s = api::new_game(NAME.to_string(), pos, CLUB_ID, SEED + pos as u64, 0);
+        let s = api::new_game(NAME.to_string(), pos, CLUB_ID, SEED + pos as u64, 0, None);
         assert_eq!(s.position, pos, "snapshot echoes position {pos}");
 
         let roles = api::get_roles();
@@ -572,7 +765,14 @@ fn each_position_seeds_matching_family() {
 #[test]
 fn advance_weeks_caps_to_one_week_while_match_is_pending() {
     let _g = serial();
-    let s0 = api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    let s0 = api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
     assert_eq!(s0.season_round, 0);
     assert!(
         !s0.week_fixtures.is_empty(),
@@ -635,10 +835,203 @@ fn advance_weeks_caps_to_one_week_while_match_is_pending() {
 #[test]
 fn retire_sets_flag_via_bridge() {
     let _g = serial();
-    api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO);
+    api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
     let s = api::retire();
     assert!(
         s.is_retired,
         "retire() must flip is_retired on the snapshot"
     );
+}
+
+/// TASK-CORE-retire-banking: retiring mid-season must fold the running
+/// season's stats into the career totals (core `Intent::Retire` does the
+/// banking — no game logic outside core). The snapshot after `retire()` must
+/// show `career_*` INCLUDING the just-finished partial season, with the
+/// season counters zeroed so the "live totals = career_* + season_*" rule
+/// keeps working on the retirement page.
+#[test]
+fn retire_banks_running_season_via_bridge() {
+    let _g = serial();
+    let (snap, _) = script_rounds(SEED, 5);
+    assert!(
+        snap.season_matches > 0,
+        "scripted rounds should have produced appearances"
+    );
+    assert_eq!(
+        snap.career_matches, 0,
+        "mid-season career totals still exclude the running season"
+    );
+
+    let s = api::retire();
+    assert!(s.is_retired);
+    assert_eq!(
+        s.career_goals,
+        snap.career_goals + snap.season_goals,
+        "retire must bank the running season's goals into the career total"
+    );
+    assert_eq!(
+        s.career_matches,
+        snap.career_matches + snap.season_matches,
+        "retire must bank the running season's matches into the career total"
+    );
+    assert_eq!(
+        (s.season_goals, s.season_matches),
+        (0, 0),
+        "banked season counters are zeroed so career_* + season_* never double-counts"
+    );
+}
+
+// ── B.3/B.4 world read-models + verdict (read-only) ──────────────────────────
+
+#[test]
+fn world_read_models_return_summaries_without_mutating_state() {
+    let _g = serial();
+    let before = api::new_game(
+        NAME.to_string(),
+        POS_FWD,
+        CLUB_ID,
+        SEED,
+        LIFESTYLE_PRO,
+        None,
+    );
+
+    let canon = api::get_pantheon_canon();
+    assert!(!canon.is_empty(), "pantheon canon must be non-empty");
+    assert!(
+        canon
+            .windows(2)
+            .all(|w| w[0].ballon_dors >= w[1].ballon_dors),
+        "canon must be sorted by Ballon d'Or count"
+    );
+
+    let standings = api::get_world_standings();
+    assert_eq!(standings.len(), 60, "one summary per league");
+    assert!(standings.iter().all(|s| !s.champion.is_empty()));
+
+    let verdict = api::get_rival_verdict();
+    // Season 1: either a named rival or the weak-era flag — never both empty.
+    assert!(verdict.has_rival || verdict.weak_era);
+
+    let final_verdict = api::get_final_verdict();
+    assert_eq!(final_verdict.len(), 4, "one verdict per school");
+    assert!(!api::should_retire(), "a 16-year-old never force-retires");
+
+    let fingerprint = api::get_world_fingerprint();
+    assert!(fingerprint.contains("1200 clubs"), "{fingerprint}");
+
+    // Read-only guarantee: the state after all these calls is identical.
+    let after = api::get_state().unwrap();
+    assert_eq!(before.season_round, after.season_round);
+    assert_eq!(before.savings, after.savings);
+    assert_eq!(before.energy, after.energy);
+}
+
+// ── Creation role choice (TASK-CORE-creation-role-choice) ────────────────────
+
+/// new_game with an explicit role must produce the same player as the direct
+/// path with that role — and a measurably different one from the dice path.
+#[test]
+fn new_game_with_role_choice_matches_direct() {
+    let _g = serial();
+
+    // Role 8 = Winger, on the default ST position (parity is about identical
+    // inputs on both paths; the role-correctness invariants live in goat-core's
+    // generation tests).
+    let bridge_snap = api::new_game(NAME.to_string(), 0, CLUB_ID, SEED, LIFESTYLE_PRO, Some(8));
+    let direct = direct_new_game_with_role(
+        SEED,
+        CLUB_ID as usize,
+        Some(goat_core::roles::RoleId::Winger),
+    );
+    assert_bridge_matches_direct(&bridge_snap, &direct, "new_game with role");
+
+    // The role picker metadata is complete and correctly family-mapped.
+    let roles = api::list_roles_for_creation();
+    assert_eq!(roles.len(), 14);
+    assert_eq!(roles[8].name, "Winger");
+    assert_eq!(roles[8].family, 1, "Winger is Midfielder family");
+    assert_eq!(roles[12].name, "Complete Forward");
+    assert_eq!(roles[12].family, 2);
+}
+
+#[test]
+fn club_picker_matches_played_world_after_changing_seed() {
+    let _guard = serial();
+    for seed in [277_005_170, SEED, 277_005_170] {
+        let clubs = api::list_clubs(seed);
+        let world = WorldGenesis::generate(seed);
+        assert_eq!(clubs.len(), world.clubs.len());
+        for club in &clubs {
+            let id = club.club_id as usize;
+            assert_eq!(club.name, world.clubs[id].name);
+            assert_eq!(club.strength, world.clubs[id].strength);
+            assert_eq!(club.div_idx as usize, world.club_league(id));
+            assert_eq!(club.div_name, world.leagues[club.div_idx as usize].name);
+        }
+        let picked = &clubs[clubs.len() / 2];
+        let state = api::new_game(
+            NAME.into(),
+            POS_FWD,
+            picked.club_id,
+            seed,
+            LIFESTYLE_PRO,
+            None,
+        );
+        assert_eq!(state.club_name, picked.name);
+        assert_eq!(state.div_name, picked.div_name);
+    }
+}
+
+#[test]
+fn async_world_summaries_keep_the_active_game_readable() {
+    let _g = serial();
+    let before = api::new_game(NAME.into(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO, None);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            start.wait();
+            for _ in 0..4 {
+                assert_eq!(api::get_world_standings().len(), 60);
+                let verdict = api::get_rival_verdict();
+                assert!(verdict.has_rival || verdict.weak_era);
+            }
+        });
+        start.wait();
+        while !worker.is_finished() {
+            let current = api::get_state().expect("summary queries must not remove GAME");
+            assert_eq!(current.season_round, before.season_round);
+            std::thread::yield_now();
+        }
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn concurrent_rounds_and_readers_share_one_active_game() {
+    let _g = serial();
+    api::new_game(NAME.into(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO, None);
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..4 {
+                    api::play_round(false);
+                }
+            });
+        }
+        start.wait();
+        for _ in 0..4 {
+            assert!(api::get_state().is_some());
+            assert!(!api::get_world_standings().is_empty());
+        }
+    });
+    assert_eq!(api::get_state().unwrap().season_round, 8);
 }

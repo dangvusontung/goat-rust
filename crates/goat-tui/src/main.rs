@@ -76,8 +76,11 @@ mod national_dispatch;
 use national_dispatch::{QualifyingCampaign, TournamentKind, TournamentPhase, TournamentRun};
 
 const SAVE_DIR: &str = "saves";
-const NUM_SLOTS: u8 = 9;
 const BEATS_JSON: &str = include_str!("../../../beats.json");
+const NUM_SLOTS: u8 = 9;
+
+mod career_trial;
+mod match_trial;
 
 /// `MatchSetup::opp_name` is `&'static str`, but generated club names are
 /// owned `String`s. Leak one copy per match — bounded by matches played in a
@@ -101,6 +104,22 @@ fn pc_position_family(pc_position: u8) -> u8 {
 }
 
 fn main() {
+    // RAM-only trials must exit before opening the career save directory.
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--match-trial") => {
+            if let Err(error) = match_trial::run(args) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        Some("--promise-trial") => {
+            career_trial::run();
+            return;
+        }
+        _ => {}
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -108,8 +127,6 @@ fn main() {
 
     std::fs::create_dir_all(SAVE_DIR).ok();
 
-    // Try to load beats.json from disk (allows updates without recompile);
-    // fall back to the compiled-in copy.
     let beats_json =
         std::fs::read_to_string("beats.json").unwrap_or_else(|_| BEATS_JSON.to_string());
     let beat_lib = match BeatLibrary::load(&beats_json) {
@@ -333,6 +350,7 @@ fn run_new_game(
     let choices = CreationChoices {
         name,
         primary_position,
+        primary_role: None,
         nationality: nationality.clone(),
         club: club_name,
     };
@@ -618,7 +636,9 @@ fn run_friendly(
     };
     let own_str = world.clubs[pc_club_id].strength;
     let make_setup = |view: &goat_core::player::PlayerView| MatchSetup {
-        player_role: best_role_for_position(state.pc_position),
+        player_role: PrimaryPosition::from_u8(state.pc_position)
+            .unwrap_or(PrimaryPosition::ST)
+            .default_role(),
         player_attrs: view.current,
         player_familiarity: view.familiarity,
         own_profile: goat_core::tactical::TacticalProfile::derive(
@@ -667,6 +687,9 @@ fn run_friendly(
                 ms.current_beat().map(|b| b.choices.len()).unwrap_or(1),
             );
             ms = advance_beat(ms, choice_idx, beat_lib, &mut match_rng);
+            if let Some(moment) = ms.moments.last() {
+                writeln!(out, " {}′ {}", moment.minute, moment.outcome_text).unwrap();
+            }
         }
         ms.final_result.unwrap_or_else(|| {
             auto_play_match_unified(beat_lib, make_setup(&view), &mut GoatRng::new(match_seed))
@@ -813,14 +836,7 @@ fn run_game_loop(
     // which must be a read-only side trip) — this guard keeps the pipeline itself to
     // exactly one run per season boundary while still letting the post-pipeline menu
     // (and read-only views from it) redisplay freely.
-    let mut season_end_done_for = if state.dated_calendar
-        && state.season_number > 0
-        && state.pc_seasons_played >= state.season_number
-    {
-        Some(state.season_number)
-    } else {
-        None
-    };
+    let mut season_end_done_for = state.pc_season_banked.then_some(state.season_number);
     // Session-local: whether the PC's club is still alive in this season's domestic
     // cup run (Design round 4, Slice 5's playable-gate dispatcher — see
     // `cup_dispatch.rs`'s doc comment for why this is deliberately not persisted in
@@ -956,7 +972,21 @@ fn run_game_loop(
             .unwrap();
             write!(out, "  > ").unwrap();
             out.flush().unwrap();
-            match lines.next() {
+            let command = loop {
+                match lines.next() {
+                    Some(Ok(l))
+                        if !matches!(
+                            l.trim().to_ascii_uppercase().as_str(),
+                            "Y" | "G" | "Z" | "Q"
+                        ) =>
+                    {
+                        write!(out, "  Choose Y, G, Z or Q > ").unwrap();
+                        out.flush().unwrap();
+                    }
+                    input => break input,
+                }
+            };
+            match command {
                 Some(Ok(l)) => match l.trim().to_ascii_uppercase().as_str() {
                     "Y" => {
                         pc_cup_alive = true; // fresh domestic-cup run each season
@@ -1404,6 +1434,7 @@ fn run_game_loop(
                         name: view.name.clone(),
                         primary_position: PrimaryPosition::from_u8(state.pc_position)
                             .unwrap_or(PrimaryPosition::ST),
+                        primary_role: None,
                         nationality: state.pc_nationality.clone(),
                         club: state.pc_club.clone(),
                     };
@@ -1645,7 +1676,9 @@ fn run_next_round(
                     goat_core::tactical::TacticalProfile::derive(50, pc_club_id as u32, world_seed)
                         .formation_slots();
                 let week_seed = match_seed ^ 0x5E1E_C710_A11C_E701u64;
-                let pc_role = best_role_for_position(state.pc_position);
+                let pc_role = PrimaryPosition::from_u8(state.pc_position)
+                    .unwrap_or(PrimaryPosition::ST)
+                    .default_role();
                 let pc_fam = view.familiarity[pc_role as usize];
                 let pc_family = pc_position_family(state.pc_position);
                 let sel_input = goat_world::population::PcSelectionInput {
@@ -1825,7 +1858,9 @@ fn run_next_round(
                 };
 
                 let make_setup = |view: &goat_core::player::PlayerView| MatchSetup {
-                    player_role: best_role_for_position(state.pc_position),
+                    player_role: PrimaryPosition::from_u8(state.pc_position)
+                        .unwrap_or(PrimaryPosition::ST)
+                        .default_role(),
                     player_attrs: view.current,
                     player_familiarity: view.familiarity,
                     own_profile,
@@ -2369,7 +2404,9 @@ fn maybe_play_cup_fixture(
         };
         let view = state.pc_display_view();
         let setup = MatchSetup {
-            player_role: best_role_for_position(state.pc_position),
+            player_role: PrimaryPosition::from_u8(state.pc_position)
+                .unwrap_or(PrimaryPosition::ST)
+                .default_role(),
             player_attrs: view.current,
             player_familiarity: view.familiarity,
             own_profile: goat_core::tactical::TacticalProfile::derive(
@@ -2531,7 +2568,9 @@ fn play_orbit_match(
         };
         let view = state.pc_display_view();
         let setup = MatchSetup {
-            player_role: best_role_for_position(state.pc_position),
+            player_role: PrimaryPosition::from_u8(state.pc_position)
+                .unwrap_or(PrimaryPosition::ST)
+                .default_role(),
             player_attrs: view.current,
             player_familiarity: view.familiarity,
             own_profile: goat_core::tactical::TacticalProfile::derive(
@@ -3277,23 +3316,6 @@ fn competition_label(competition_id: goat_calendar::CompetitionId) -> &'static s
     }
 }
 
-/// Family-representative match role for a 0..7 PrimaryPosition discriminant
-/// (0=ST … 7=CB). The pre-revision 0..2 mapping would deploy a Striker (0) as
-/// a CentreBack.
-fn best_role_for_position(pc_position: u8) -> RoleId {
-    use goat_core::{positions::PrimaryPosition, roles::PositionFamily};
-    match PrimaryPosition::from_u8(pc_position)
-        .unwrap_or(PrimaryPosition::ST)
-        .family()
-    {
-        PositionFamily::Defender => RoleId::CentreBack,
-        PositionFamily::Midfielder => RoleId::CentralMid,
-        PositionFamily::Forward => RoleId::CompleteForward,
-    }
-}
-
-// ── PA2 M3: orbit individual residue ──────────────────────────────────────────
-
 /// Assemble the individual residue of one deep-simmed PC match — one credit
 /// line per starter on each side (an appearance + result for the form EMA),
 /// with goals/assists mapped off the engine's goal credits. `own_result` is
@@ -3585,7 +3607,9 @@ fn run_academy_round(
     };
     let view = state.pc_display_view();
     let make_setup = |view: &goat_core::player::PlayerView| MatchSetup {
-        player_role: best_role_for_position(state.pc_position),
+        player_role: PrimaryPosition::from_u8(state.pc_position)
+            .unwrap_or(PrimaryPosition::ST)
+            .default_role(),
         player_attrs: view.current,
         player_familiarity: view.familiarity,
         own_profile: goat_core::tactical::TacticalProfile::derive(
@@ -3727,6 +3751,7 @@ fn run_academy_round(
     )
 }
 
+// ── Table display ─────────────────────────────────────────────────────────────
 // ── Table display ─────────────────────────────────────────────────────────────
 fn render_table(out: &mut impl Write, state: &WorldState, world: &WorldGenesis) {
     let div_idx = state.pc_div_idx as usize;
@@ -4060,8 +4085,21 @@ fn run_awards_and_pundits(
     let rankings = all_rankings(&ev, &axes);
 
     writeln!(out, "\n  --- THE PUNDITS ---").unwrap();
-    for pundit in PUNDITS.iter() {
-        let (_, rank, _) = rankings[pundit.school_idx];
+    // Slice 4 (round 6): the season's aggregate pundit impact on Sporting
+    // reputation — per-school average of tier-scaled sentiment deltas, summed
+    // across the 4 schools. Computed from the post-legacy rankings, applied
+    // additively AFTER ApplySeasonEndLegacy (which already overwrote
+    // pc_sporting_rep with the performance-only value) via its own intent.
+    let school_ranks: Vec<usize> = rankings.iter().map(|&(_, rank, _)| rank).collect();
+    let total_pundit_delta =
+        goat_meta::pundits::season_pundit_rep_delta(&school_ranks, state.world_seed);
+
+    for (pundit_idx, pundit) in PUNDITS.iter().enumerate() {
+        // Round 6 Slice 3: the credibility tier is computed here, at the one
+        // live comment call site (never stored on the const struct, never
+        // persisted — Slice 2.2). Shown in the byline (Slice 3.2) and consumed
+        // by the Reputation-impact wiring (Slice 4).
+        let tier = goat_meta::pundits::tier_for(pundit_idx, state.world_seed);
         let ctx = PunditContext::Season {
             goals: state.pc_season_goals,
             matches: state.pc_season_matches,
@@ -4069,7 +4107,14 @@ fn run_awards_and_pundits(
             finish_pos,
         };
         let comment = pundit_comment(pundit, &axes, &ctx, pc_name, &pc_club, season);
-        writeln!(out, "\n  {} ({}):", pundit.name, pundit.role).unwrap();
+        writeln!(
+            out,
+            "\n  {} ({}) [{}]:",
+            pundit.name,
+            pundit.role,
+            tier.name()
+        )
+        .unwrap();
         // Word-wrap at ~60 chars
         let words: Vec<&str> = comment.split_whitespace().collect();
         let mut line = String::from("  \"");
@@ -4084,7 +4129,22 @@ fn run_awards_and_pundits(
         if !line.trim().is_empty() {
             writeln!(out, "{}\"", line).unwrap();
         }
-        let _ = rank;
+    }
+
+    if total_pundit_delta != 0 {
+        writeln!(
+            out,
+            "\n  (Pundit chatter nudges your sporting reputation by {:+}.)",
+            total_pundit_delta
+        )
+        .unwrap();
+        state = reduce(
+            state,
+            Intent::ApplyPunditReputationImpact {
+                sporting_rep_delta: total_pundit_delta,
+            },
+            &mut GoatRng::new(0),
+        );
     }
 
     state

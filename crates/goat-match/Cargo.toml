@@ -10,3 +10,7 @@ goat-core   = { path = "../goat-core"   }
 goat-traits = { path = "../goat-traits" }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
+
+[[example]]
+name = "pitch_web"
+crate-type = ["cdylib"]

@@ -43,6 +43,7 @@ fn setup_state() -> WorldState {
 
     let choices = CreationChoices {
         name: "Round-Trip Sam".into(),
+        primary_role: None,
         primary_position: PrimaryPosition::ST,
         nationality: "England".to_string(),
         club: world.clubs[pc_club_id].name.clone(),
@@ -1896,4 +1897,34 @@ fn sim14_dated_layout29_migrates_without_enabling_dated_market() {
     let loaded = goat_save::save::from_bytes(&bytes).unwrap();
     assert_eq!(loaded.competition_calendar, state.competition_calendar);
     assert!(!loaded.competition_calendar.unwrap().market_enabled);
+}
+#[test]
+fn season_banking_status_survives_save_and_v31_migration() {
+    use goat_save::save::{from_bytes, to_bytes};
+
+    let mut state = setup_state();
+    state.season_number = 1;
+    state.pc_seasons_played = 1;
+    state.pc_season_banked = true;
+    state.pc_season_goals = 6;
+    state.pc_career_goals = 6;
+    let mut bytes = to_bytes(&from_world_state(
+        &state,
+        &state.players.snapshot(state.pc_player_id.unwrap()),
+    ));
+    let current = from_bytes(&bytes).unwrap();
+    assert!(current.pc_season_banked);
+    assert!(!current.pc_retired);
+
+    // v31 has the same byte layout, but used only a 0/1 retirement byte.
+    state.pc_season_banked = false;
+    bytes = to_bytes(&from_world_state(
+        &state,
+        &state.players.snapshot(state.pc_player_id.unwrap()),
+    ));
+    bytes[4..8].copy_from_slice(&31u32.to_le_bytes());
+    let legacy = from_bytes(&bytes).unwrap();
+    let restored = to_world_state(&legacy, &test_world());
+    let retired = reduce(restored, Intent::Retire, &mut GoatRng::new(0));
+    assert_eq!(retired.pc_career_goals, 6);
 }

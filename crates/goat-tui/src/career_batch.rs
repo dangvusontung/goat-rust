@@ -118,6 +118,7 @@ fn run_one(
     let pc_club_id = world.leagues[div_idx].clubs[0];
 
     let choices = CreationChoices {
+        primary_role: None,
         name: "Batch".into(),
         primary_position: pos,
         nationality: "England".to_string(),

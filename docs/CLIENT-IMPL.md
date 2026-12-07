@@ -48,10 +48,10 @@ Call these once when the app starts, before anything else.
 
 ```
 1. load_beat_library(json)   // pass bundled beats.json asset string; returns bool (ok)
-2. list_clubs()              // populate the new-game club picker
+2. list_clubs(seed)          // populate the new-game club picker
 ```
 
-If `load_beat_library` returns false, the bundled fallback inside the binary is used
+If `load_beat_library` returns false, the live engine fallback inside the binary is used
 automatically — you do not need to handle this case explicitly; the bridge self-heals.
 
 ---
@@ -62,7 +62,7 @@ automatically — you do not need to handle this case explicitly; the bridge sel
                        ┌─────────────────────────────┐
                        │  App Start                  │
                        │  load_beat_library()        │
-                       │  list_clubs()               │
+                       │  list_clubs(seed)           │
                        └──────┬──────────────────────┘
                               │
              ┌────────────────▼────────────────┐
@@ -130,19 +130,20 @@ Use for refreshing UI without triggering any mutation.
 
 ### 4.2 New Game / Load
 
-#### `list_clubs() → Vec<ClubDto>`
+#### `list_clubs(seed) → Vec<ClubDto>`
 Returns all clubs across all divisions. Use to populate the club picker during character
-creation. See `ClubDto`.
+creation. If the seed changes, reload the picker and clear the previous selection.
 
-#### `new_game(player_name, position, club_id, seed, lifestyle) → GoatGameState`
+#### `new_game(player_name, position, club_id, seed, lifestyle, primary_role) → GoatGameState`
 
 | Param | Type | Values |
 |---|---|---|
 | `player_name` | `String` | Any non-empty string |
 | `position` | `u8` | `0..7` — one of the 8 specific `PrimaryPosition`s (widened from the old `0..2` broad-family range): `0`=ST `1`=W `2`=WM `3`=CAM `4`=CM `5`=DM `6`=FB `7`=CB. Out-of-range values default to ST. |
-| `club_id` | `u32` | `ClubDto.club_id` from `list_clubs()` |
-| `seed` | `u64` | Any; use `0` for a random feel (pass system time nanos) |
+| `club_id` | `u32` | `ClubDto.club_id` from `list_clubs(seed)` |
+| `seed` | `u64` | Use the same seed passed to `list_clubs(seed)`. Zero also produces a deterministic world. |
 | `lifestyle` | `u8` | **Ignored.** Kept only for FFI binary compatibility with the existing `frb_generated.rs` signature. Lifestyle is now derived, not chosen — see the note below. |
+| `primary_role` | `Option<u8>` | ID from `list_roles_for_creation()` (14 roles), or `None` for automatic selection. |
 
 Creates a new `WorldState`, generates the player from the seed, initialises the world
 and peer cohort, and starts Season 1. Returns the initial `GoatGameState`.
@@ -602,19 +603,18 @@ multiple bridge functions concurrently from Dart isolates — route through a si
 isolate or a dedicated state management layer.
 
 ### 7.2 Seed selection
-The seed governs the entire universe. Pass wall-clock nanoseconds as `u64` when the
-player does not enter a seed manually — this provides effectively random generation
-while preserving shareability when the player notes their seed.
+Flutter draws a random 30-bit seed before loading clubs. On re-roll, clear the
+selected club and reload the list. Pass the displayed seed unchanged to creation.
 
 ### 7.3 Interactive match session
 `start_interactive_match()` locks an internal `ACTIVE_MATCH` session. Do not call
 `play_round()`, `advance_week()`, or any other mutating function while the session is
 open. The session clears automatically when `BeatOutcomeDto.is_complete = true`.
 
-### 7.4 Auto-play fallback
-If the player starts an interactive match (`start_interactive_match()`) but then
-navigates away, you must call `play_round(false)` (auto-play) to advance the round
-and clear the session — or handle it by preventing navigation during an active match.
+### 7.4 Switching tabs
+Flutter keeps the match and its history in memory across tabs. Block saving and
+leaving the career until full time. A rejected choice leaves the current beat open
+for retry. Display `outcome_text` alongside the outcome flags and score.
 
 ### 7.5 Season end order is mandatory
 The call order in §4.6 is load-bearing. Calling `start_next_season()` before

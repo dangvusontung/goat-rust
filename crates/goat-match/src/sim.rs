@@ -32,6 +32,10 @@ use crate::discipline::{red_mist_roll, resolve_card, FoulRisk, RefPersonality};
 use crate::headspace::Headspace;
 use crate::squad::{SquadPlayer, SquadSheet, POS_DEF, POS_FWD, POS_MID};
 
+#[path = "live.rs"]
+mod live;
+pub use live::Temperament;
+
 // ── Tuning ────────────────────────────────────────────────────────────────────
 
 const BASE_STAMINA_COST: u8 = 3;
@@ -157,6 +161,7 @@ pub const DECISIVE_MINUTE_CUTOFF: u32 = 80;
 /// into every `start_match` call. The library is read-only after construction.
 #[derive(Debug, Clone)]
 pub struct BeatLibrary {
+    temperament: Option<Temperament>,
     raw: RawBeatLibrary,
 }
 
@@ -203,8 +208,24 @@ struct FlowLens<'a> {
 }
 
 impl BeatLibrary {
+    /// Experimental minute simulation for web and bridge previews.
+    /// Career setups with substitutions use the authored match flow instead.
+    pub fn live(temperament: Temperament) -> Self {
+        Self {
+            temperament: Some(temperament),
+            raw: RawBeatLibrary {
+                opportunity_text: Default::default(),
+                situations: vec![],
+                actions: vec![],
+                outcomes: vec![],
+            },
+        }
+    }
+
+    /// Load the authored situation and outcome pools for the tactical match flow.
     pub fn load(json: &str) -> Result<Self, serde_json::Error> {
         Ok(Self {
+            temperament: None,
             raw: RawBeatLibrary::from_json(json)?,
         })
     }
@@ -714,6 +735,10 @@ pub fn is_clutch(m: &MomentSummary) -> bool {
 pub struct ActiveMatchState {
     realistic: Option<DatedMatch>,
     pub setup: MatchSetup,
+    beat_idx: usize,
+    live: Option<live::Pitch>,
+    /// Experimental minute engine only: history plus the pending decision.
+    beats: Vec<GeneratedBeat>,
     shared_model: bool,
     unified: Option<UnifiedOptions>,
     pending_opportunity: Option<goat_core::match_model::TeamOpportunity>,
@@ -780,12 +805,22 @@ pub struct ActiveMatchState {
 }
 
 impl ActiveMatchState {
+    /// Zone of the live situation, from our box (0) to their box (4).
+    pub fn pitch_zone(&self) -> Option<u8> {
+        self.live.as_ref().map(|p| p.zone as u8)
+    }
+
     pub fn current_beat(&self) -> Option<&GeneratedBeat> {
+        if self.live.is_some() {
+            return (!self.is_complete)
+                .then(|| self.beats.get(self.beat_idx))
+                .flatten();
+        }
         self.current.as_ref()
     }
 
     pub fn current_minute(&self) -> u32 {
-        self.minute
+        self.live.as_ref().map_or(self.minute, |p| p.minute)
     }
 }
 
@@ -843,6 +878,11 @@ fn initialize_match(
     realistic: Option<DatedMatch>,
 ) -> ActiveMatchState {
     let headspace = Headspace::from_form(setup.form);
+    let live = lib.temperament.map(live::Pitch::new);
+    debug_assert!(
+        live.is_none() || setup.sub_context.is_none(),
+        "the minute engine does not support substitutions"
+    );
     // Kickoff possession: the midfield battle decides.
     let share = if shared_model {
         shared_possession_share(
@@ -853,7 +893,7 @@ fn initialize_match(
     } else {
         possession_share(setup.own_profile.midfield, setup.opp_profile.midfield, 0, 0)
     };
-    let possession = if rng.next_range_u64(1, 100) <= share {
+    let possession = if live.is_some() || rng.next_range_u64(1, 100) <= share {
         Possession::Own
     } else {
         Possession::Opp
@@ -878,6 +918,9 @@ fn initialize_match(
         )
         .collect();
     let mut ms = ActiveMatchState {
+        live,
+        beats: Vec::new(),
+        beat_idx: 0,
         realistic,
         shared_model,
         unified,
@@ -945,7 +988,11 @@ fn initialize_match(
         response_ticks: 0,
         response_side: Possession::Opp,
     };
-    run_until_decision(&mut ms, lib, rng);
+    if ms.live.is_some() {
+        live::resume(&mut ms, rng);
+    } else {
+        run_until_decision(&mut ms, lib, rng);
+    }
     ms
 }
 
@@ -957,6 +1004,9 @@ pub fn advance_beat(
     lib: &BeatLibrary,
     rng: &mut impl RngSource,
 ) -> ActiveMatchState {
+    if ms.live.is_some() {
+        return advance_live(ms, choice_idx, rng);
+    }
     let Some(beat) = ms.current.take() else {
         run_until_decision(&mut ms, lib, rng);
         return ms;
@@ -1159,7 +1209,12 @@ fn auto_play_model(
     while !ms.is_complete {
         let choice_idx = ms
             .current_beat()
-            .map(|b| auto_pick_generated_choice(&b.choices, &ms.setup.player_attrs))
+            .map(|b| {
+                ms.live.as_ref().map_or_else(
+                    || auto_pick_generated_choice(&b.choices, &ms.setup.player_attrs),
+                    |p| p.pick(&ms, b),
+                )
+            })
             .unwrap_or(0);
         ms = advance_beat(ms, choice_idx, lib, rng);
     }
@@ -1168,6 +1223,118 @@ fn auto_play_model(
 }
 
 // ── The flow ──────────────────────────────────────────────────────────────────
+
+fn advance_live(
+    mut ms: ActiveMatchState,
+    choice_idx: usize,
+    rng: &mut impl RngSource,
+) -> ActiveMatchState {
+    let Some(beat) = ms.current_beat().cloned() else {
+        return ms;
+    };
+    if choice_idx >= beat.choices.len() {
+        return ms;
+    }
+    let choice = &beat.choices[choice_idx];
+
+    let goals_behind = ms.goals_against as i32 - ms.goals_for as i32;
+    let minutes_remaining = 90u32.saturating_sub(ms.current_minute());
+    let desp_mod = Headspace::desperation_mod(
+        goals_behind,
+        minutes_remaining,
+        ms.setup.player_attrs[AttrId::Composure as usize],
+    );
+
+    let action = ms.live.as_ref().unwrap().actions[choice_idx];
+    let success = action.certain()
+        || resolve_contest(
+            ms.setup.player_attrs[choice.primary as usize],
+            choice.difficulty,
+            &ms.headspace,
+            ms.stamina,
+            desp_mod,
+            rng,
+        );
+
+    let outcome = if success {
+        &choice.success
+    } else {
+        &choice.failure
+    };
+
+    ms.player_output = (ms.player_output + outcome.output_delta as i32).clamp(0, 100);
+    ms.headspace.apply(
+        &outcome.headspace,
+        ms.setup.player_attrs[AttrId::Composure as usize],
+    );
+    let stamina_cost = Fixed::from_int((BASE_STAMINA_COST + outcome.stamina_cost) as i32);
+    ms.stamina = (ms.stamina - stamina_cost).clamp(Fixed::ZERO, STARTING_STAMINA);
+
+    // Capture the score BEFORE this beat's own event lands (BL5.2): a decisive
+    // moment is judged against the score it broke, not the score it created.
+    let goals_for_before = ms.goals_for;
+    let goals_against_before = ms.goals_against;
+
+    if let Some(ev) = outcome.score_event {
+        match ev {
+            ScoreEvent::GoalFor | ScoreEvent::AssistFor => ms.goals_for += 1,
+            ScoreEvent::GoalAgainst => ms.goals_against += 1,
+        }
+        ms.goal_credits.push(GoalCredit {
+            event: ev,
+            scorer: if ev == ScoreEvent::GoalFor {
+                GoalActor::Pc
+            } else {
+                GoalActor::Npc(None)
+            },
+            assist: (ev == ScoreEvent::AssistFor).then_some(GoalActor::Pc),
+        });
+    }
+
+    if !action.social() {
+        award_familiarity_xp(&mut ms, choice.primary);
+    }
+
+    ms.moments.push(MomentSummary {
+        beat_id: beat.situation_id.clone(),
+        minute: ms.current_minute(),
+        choice_idx,
+        success,
+        setup_text: beat.setup.clone(),
+        outcome_text: outcome.text.clone(),
+        goal_event: outcome.score_event,
+        is_action: true,
+        goals_for_before,
+        goals_against_before,
+        success_event: choice.success.score_event,
+        failure_event: choice.failure.score_event,
+    });
+
+    ms.beat_idx += 1;
+    if let Some(risk) = action.risk(success) {
+        match resolve_card(
+            &risk,
+            ms.setup.player_aggression,
+            ms.headspace.frustration,
+            ms.setup.dirty_rep,
+            ms.setup.ref_personality,
+            ms.yellow_cards,
+            rng,
+        ) {
+            Some(DisciplineEvent::YellowCard) => ms.yellow_cards += 1,
+            Some(DisciplineEvent::RedCard) => {
+                ms.red_card = true;
+                ms.minutes_played = ms.current_minute();
+                ms.pc_on_pitch = false;
+                live::resume(&mut ms, rng);
+                return ms;
+            }
+            None => {}
+        }
+    }
+    live::react(&mut ms, action, success, rng);
+    ms
+}
 
 /// Run tick after tick until the PC is involved (a beat waits for a decision)
 /// or the match ends.
@@ -2304,7 +2471,9 @@ fn build_result(ms: &ActiveMatchState) -> MatchResult {
     // Close any open on-pitch stint (full time, or whatever stopped the match).
     let mut minutes = ms.minutes_played;
     if ms.pc_on_pitch {
-        minutes += ms.minute.saturating_sub(ms.last_on_minute.unwrap_or(0));
+        minutes += ms
+            .current_minute()
+            .saturating_sub(ms.last_on_minute.unwrap_or(0));
     }
     let minutes_played = minutes.min(FULL_TIME);
     // Linear opportunity weighting (PA2 M4, locked): a player can only move his

@@ -25,10 +25,7 @@ use goat_fixed::Fixed;
 use goat_match::{
     beats::ScoreEvent,
     discipline::RefPersonality,
-    sim::{
-        advance_beat, auto_play_match_unified, start_match_unified, ActiveMatchState, BeatLibrary,
-        MatchSetup,
-    },
+    sim::{advance_beat, auto_play_match, start_match, ActiveMatchState, BeatLibrary, MatchSetup},
 };
 use goat_rng::{GoatRng, RngSource};
 use goat_traits::PlayerTraits;
@@ -82,17 +79,13 @@ fn live_league_clubs(world: &WorldGenesis, state: &WorldState, league_id: usize)
     effective_league_clubs(world, pc_nation, &state.pc_nation_membership, league_id)
 }
 
-/// Bundled beats.json compiled into the binary.
-const BUNDLED_BEATS_JSON: &str = include_str!("../../../beats.json");
-
 fn with_beat_lib<F, T>(f: F) -> T
 where
     F: FnOnce(&BeatLibrary) -> T,
 {
     let mut lock = BEAT_LIB.lock().expect("beat_lib lock poisoned");
     if lock.is_none() {
-        *lock =
-            Some(BeatLibrary::load(BUNDLED_BEATS_JSON).expect("bundled beats.json must be valid"));
+        *lock = Some(BeatLibrary::live(Default::default()));
     }
     f(lock.as_ref().unwrap())
 }
@@ -174,6 +167,10 @@ struct StateSnapshot {
     pre_season: bool,
     /// Current pre-season week (0..6); meaningless when `pre_season` is false.
     pre_season_week: u32,
+    match_due: bool,
+    /// Current standing training routine, display-ready ("Finishing, Vision
+    /// [Medium]" / "No focus [Medium]").
+    routine_text: String,
     table: Vec<TableRowDto>,
 }
 
@@ -210,7 +207,7 @@ fn to_json<T: Serialize>(v: &T) -> String {
 fn season_week(s: &WorldState) -> u32 {
     match s.pc_player_id {
         Some(id) => {
-            let start = goat_core::tuning::START_AGE_WEEKS + (s.season_number - 1) * 52;
+            let start = goat_core::tuning::START_AGE_WEEKS + s.season_number.saturating_sub(1) * 52;
             s.players.get_age_weeks(id).saturating_sub(start)
         }
         None => 0,
@@ -220,6 +217,12 @@ fn season_week(s: &WorldState) -> u32 {
 /// True during the 7-week pre-season lead (before round 1's grid week).
 fn in_pre_season(s: &WorldState) -> bool {
     s.season_number > 0 && s.season_round == 0 && season_week(s) < PRE_SEASON_WEEKS as u32
+}
+
+fn league_match_due(s: &WorldState) -> bool {
+    s.season_number > 0
+        && s.season_round < ROUNDS_PER_SEASON as u32
+        && season_week(s) >= round_to_week(s.season_round as usize) as u32
 }
 
 fn err_json(msg: impl std::fmt::Display) -> String {
@@ -306,7 +309,9 @@ fn build_snapshot(s: &WorldState) -> StateSnapshot {
 
     let season_year = s.career_base_year + s.season_number.saturating_sub(1);
     let cal_week = if s.season_number > 0 {
-        round_to_week(s.season_round.min(ROUNDS_PER_SEASON as u32 - 1) as usize)
+        season_week(s)
+            .min(round_to_week(s.season_round.min(ROUNDS_PER_SEASON as u32 - 1) as usize) as u32)
+            as usize
     } else {
         0
     };
@@ -361,6 +366,22 @@ fn build_snapshot(s: &WorldState) -> StateSnapshot {
         season_over: s.season_round >= ROUNDS_PER_SEASON as u32,
         pre_season: in_pre_season(s),
         pre_season_week: season_week(s),
+        match_due: league_match_due(s),
+        routine_text: {
+            use goat_core::attrs::ATTR_NAMES;
+            let names: Vec<&str> = s
+                .pc_routine
+                .focus_attrs
+                .iter()
+                .map(|a| ATTR_NAMES[*a as usize])
+                .collect();
+            let focus = if names.is_empty() {
+                "No focus".to_string()
+            } else {
+                names.join(", ")
+            };
+            format!("{} [{}]", focus, s.pc_routine.intensity.name())
+        },
         table,
     }
 }
@@ -415,19 +436,6 @@ fn beat_to_dto(
     }
 }
 
-/// Family-representative match role for a position (copied from the bridge).
-fn match_role_for_position(pc_position: u8) -> goat_core::roles::RoleId {
-    use goat_core::roles::PositionFamily;
-    match PrimaryPosition::from_u8(pc_position)
-        .unwrap_or(PrimaryPosition::ST)
-        .family()
-    {
-        PositionFamily::Defender => goat_core::roles::RoleId::CentreBack,
-        PositionFamily::Midfielder => goat_core::roles::RoleId::CentralMid,
-        PositionFamily::Forward => goat_core::roles::RoleId::CompleteForward,
-    }
-}
-
 fn build_match_setup(
     s: &WorldState,
     own_strength: u8,
@@ -446,7 +454,9 @@ fn build_match_setup(
     let opp_name: &'static str = Box::leak(opp_name.to_string().into_boxed_str());
     let pc_club_id = s.pc_club_idx as u32;
     MatchSetup {
-        player_role: match_role_for_position(s.pc_position),
+        player_role: PrimaryPosition::from_u8(s.pc_position)
+            .unwrap_or(PrimaryPosition::ST)
+            .default_role(),
         player_attrs: view.current,
         player_familiarity: view.familiarity,
         own_profile: goat_core::tactical::TacticalProfile::derive(
@@ -579,7 +589,8 @@ fn apply_round(
             pc_output,
             pc_result,
             round_results,
-            rest_weeks: goat_world::rest_weeks_after_round(round),
+            // The web advances idle weeks separately so their events are visible.
+            rest_weeks: 0,
             week_ends: goat_world::week_ends_after_round(round),
         },
         &mut GoatRng::new(0),
@@ -691,6 +702,7 @@ pub fn new_game(
     let choices = CreationChoices {
         name: name.to_string(),
         primary_position,
+        primary_role: None,
         nationality: nationality.clone(),
         club: club.name.clone(),
     };
@@ -829,7 +841,11 @@ pub fn train() -> String {
     }
 
     let already_trained = state.pc_week_training_done;
-    let state = reduce(state, Intent::AdvanceWeek, &mut GoatRng::new(seed));
+    let idle_week = !league_match_due(&state) && state.season_round < ROUNDS_PER_SEASON as u32;
+    let mut state = reduce(state, Intent::AdvanceWeek, &mut GoatRng::new(seed));
+    if idle_week {
+        state.pc_week_training_done = false;
+    }
 
     let text = if already_trained {
         "You've already trained this week — Play or Skip this round's match to continue."
@@ -850,8 +866,7 @@ pub fn train() -> String {
 
 /// Rest one pre-season week: tick the week with a no-focus routine (no
 /// attribute growth) using existing intents only — the standing routine is
-/// restored afterwards. Pre-season only; the competition weeks already rest
-/// automatically via the round bookkeeping. Mirrors the TUI, where "rest" is
+/// restored afterwards. Pre-season only. Mirrors the TUI, where "rest" is
 /// simply not having a focus for the week's tick.
 #[wasm_bindgen]
 pub fn rest_week() -> String {
@@ -946,7 +961,11 @@ pub fn play_friendly_start() -> String {
         let mut rng = GoatRng::new(match_seed);
         let own_str = world.clubs[pc_club_id].strength;
         let setup = build_match_setup(s, own_str, opp.strength, &opp.name, match_seed);
-        let ms = with_beat_lib(|lib| start_match_unified(lib, setup, &mut rng));
+        let ms = start_match(
+            &BeatLibrary::live(goat_match::sim::Temperament::from_seed(s.world_seed)),
+            setup,
+            &mut rng,
+        );
         Ok(ActiveMatchSession {
             state: ms,
             rng,
@@ -974,6 +993,213 @@ pub fn play_friendly_start() -> String {
     to_json(&dto)
 }
 
+/// All 30 attribute ids + names, for the routine picker's UI.
+#[wasm_bindgen]
+pub fn get_attrs() -> String {
+    use goat_core::attrs::{AttrId, ATTR_NAMES};
+    let attrs: Vec<serde_json::Value> = AttrId::ALL
+        .iter()
+        .map(|a| serde_json::json!({ "id": *a as u8, "name": ATTR_NAMES[*a as usize] }))
+        .collect();
+    serde_json::to_string(&attrs).expect("DTO serialization is infallible")
+}
+
+/// Set the standing training routine (ports the TUI's [S]): up to 4 focus
+/// attributes by AttrId discriminant + intensity (0=Low, 1=Medium, 2=High).
+/// An empty `attr_ids` clears the focus ("No focus"). Persists until changed.
+#[wasm_bindgen]
+pub fn set_routine(attr_ids: Vec<u8>, intensity: u8) -> String {
+    let state = match take_state() {
+        Ok(s) => s,
+        Err(e) => return err_json(e),
+    };
+    let valid: Vec<u8> = attr_ids
+        .into_iter()
+        .filter(|&a| (a as usize) < goat_core::attrs::NUM_ATTRS)
+        .take(4)
+        .collect();
+    let focus_attrs: Vec<goat_core::attrs::AttrId> = valid
+        .iter()
+        .map(|&a| goat_core::attrs::AttrId::ALL[a as usize])
+        .collect();
+    let intensity = match intensity {
+        0 => goat_core::week::Intensity::Low,
+        2 => goat_core::week::Intensity::High,
+        _ => goat_core::week::Intensity::Medium,
+    };
+    let state = reduce(
+        state,
+        Intent::SetRoutine {
+            routine: goat_core::week::Routine {
+                focus_attrs,
+                intensity,
+            },
+        },
+        &mut GoatRng::new(0),
+    );
+    let snap = build_snapshot(&state);
+    let text = format!("Routine set: {}", snap.routine_text);
+    set_state(state);
+    serde_json::json!({ "text": text, "state": snap }).to_string()
+}
+
+/// Auto-advance (Tùng's refinement of the fast-forward port): tick one week at
+/// a time inside Rust — never a JS-side loop — and stop at the first real
+/// reason to:
+/// - `match_due`: the PC's club has a league fixture this week (the round is
+///   offered via the normal Play/Skip Match UI),
+/// - `event`: a noteworthy development event or calendar flashpoint fired this
+///   week (never skip past one),
+/// - `season_over`: the season is done (Season End UI takes over),
+/// - `cap`: a hang-guard only (CAP_WEEKS), not a UX limit.
+///
+/// Each tick is the existing `Intent::AdvanceWeeks{1}` (which itself stops at
+/// the first noteworthy event) — no formula changes, no core changes.
+#[wasm_bindgen]
+pub fn auto_advance() -> String {
+    /// Hang-guard only: stops a pathological no-event loop. A match week is at
+    /// most 2 ticks away in the real grid, so hitting this means something
+    /// structural broke — surface it, don't loop forever.
+    const CAP_WEEKS: u32 = 60;
+
+    let mut state = match take_state() {
+        Ok(s) => s,
+        Err(e) => return err_json(e),
+    };
+    if in_pre_season(&state) {
+        let snap = build_snapshot(&state);
+        set_state(state);
+        return serde_json::json!({
+            "text": "Pre-season weeks tick one at a time — use Train / Rest / Play Friendly.",
+            "state": snap,
+            "stop_reason": "pre_season",
+            "weeks_advanced": 0,
+        })
+        .to_string();
+    }
+
+    let mut weeks = 0u32;
+    let mut lines: Vec<String> = Vec::new();
+    let stop_reason = loop {
+        if state.season_round >= ROUNDS_PER_SEASON as u32 {
+            break "season_over";
+        }
+        // A league fixture is due once the grid week reaches the next round's
+        // week (age-derived — see season_week).
+        if league_match_due(&state) {
+            break "match_due";
+        }
+        if weeks >= CAP_WEEKS {
+            break "cap";
+        }
+
+        let pc_id = state.pc_player_id.unwrap_or(0);
+        let seed = {
+            let view = state.players.snapshot(pc_id);
+            (view.age_weeks as u64).wrapping_mul(6364136223846793005)
+        };
+        state = reduce(
+            state,
+            Intent::AdvanceWeeks { n: 1 },
+            &mut GoatRng::new(seed),
+        );
+        // The tick spent the idle week, not the newly opened week.
+        state.pc_week_training_done = false;
+        weeks += 1;
+
+        lines.extend(week_events_text(&state));
+        {
+            use goat_calendar::WindowKind;
+            for f in &state.last_week_flashpoints {
+                let (icon, label) = match f.window {
+                    WindowKind::TransferSummer => ("⇄", "The summer transfer window is open."),
+                    WindowKind::TransferWinter => ("⇄", "The winter transfer window is open."),
+                    WindowKind::InternationalBreak => {
+                        ("✈", "International break — call-ups announced.")
+                    }
+                    WindowKind::OffSeason => ("☼", "The off-season has begun."),
+                };
+                lines.push(format!("{icon}  CALENDAR: {label}"));
+            }
+        }
+        // Eventful week — stop right here, don't skip past it.
+        if !state.last_week_events.is_empty() || !state.last_week_flashpoints.is_empty() {
+            break "event";
+        }
+    };
+
+    let head = match stop_reason {
+        "match_due" => format!(
+            "Auto-advanced {weeks} week(s) — match due: Round {}/{}.",
+            state.season_round + 1,
+            ROUNDS_PER_SEASON
+        ),
+        "season_over" => "The season is over — Season End is next.".to_string(),
+        "event" => format!("Auto-advanced {weeks} week(s) — stopped for an event."),
+        _ => format!("Auto-advanced {weeks} week(s) — safety cap hit (this should not happen)."),
+    };
+    let text = if lines.is_empty() {
+        head
+    } else {
+        format!("{head}\n{}", lines.join("\n"))
+    };
+    let snap = build_snapshot(&state);
+    set_state(state);
+    serde_json::json!({ "text": text, "state": snap, "stop_reason": stop_reason, "weeks_advanced": weeks }).to_string()
+}
+
+/// Fast-forward N weeks (ports the TUI's [F]): each week auto-applies the
+/// standing routine; the loop stops early at the first noteworthy development
+/// event; all events/flashpoints across the skipped weeks are accumulated and
+/// returned at the end. Competition-season only — pre-season weeks are driven
+/// one at a time via train()/rest_week() so the friendly offer isn't skipped.
+#[wasm_bindgen]
+pub fn advance_weeks(n: u32) -> String {
+    let state = match take_state() {
+        Ok(s) => s,
+        Err(e) => return err_json(e),
+    };
+    if in_pre_season(&state) {
+        let snap = build_snapshot(&state);
+        set_state(state);
+        return serde_json::json!({
+            "text": "Pre-season weeks tick one at a time — use Train / Rest / Play Friendly.",
+            "state": snap,
+        })
+        .to_string();
+    }
+    let pc_id = state.pc_player_id.unwrap_or(0);
+    let seed = {
+        let view = state.players.snapshot(pc_id);
+        (view.age_weeks as u64).wrapping_mul(6364136223846793005)
+    };
+    let state = reduce(state, Intent::AdvanceWeeks { n }, &mut GoatRng::new(seed));
+
+    let mut lines = week_events_text(&state);
+    {
+        use goat_calendar::WindowKind;
+        for f in &state.last_week_flashpoints {
+            let (icon, label) = match f.window {
+                WindowKind::TransferSummer => ("⇄", "The summer transfer window is open."),
+                WindowKind::TransferWinter => ("⇄", "The winter transfer window is open."),
+                WindowKind::InternationalBreak => {
+                    ("✈", "International break — call-ups announced.")
+                }
+                WindowKind::OffSeason => ("☼", "The off-season has begun."),
+            };
+            lines.push(format!("{icon}  CALENDAR: {label}"));
+        }
+    }
+    let text = if lines.is_empty() {
+        format!("Advanced {n} week(s). Quiet stretch.")
+    } else {
+        format!("Advanced {n} week(s).\n{}", lines.join("\n"))
+    };
+    let snap = build_snapshot(&state);
+    set_state(state);
+    serde_json::json!({ "text": text, "state": snap }).to_string()
+}
+
 /// Auto-play the current round and apply the result, exactly like the bridge's
 /// `play_round`. Returns result summary text + state.
 #[wasm_bindgen]
@@ -999,6 +1225,12 @@ pub fn skip_match() -> String {
             "state": snap,
         })
         .to_string();
+    }
+
+    if !league_match_due(&state) {
+        let snap = build_snapshot(&state);
+        set_state(state);
+        return serde_json::json!({ "text": "No league fixture this week — use Auto-advance or Train.", "state": snap }).to_string();
     }
 
     let round = state.season_round as usize;
@@ -1061,7 +1293,11 @@ pub fn skip_match() -> String {
         )
     } else {
         let setup = build_match_setup(&state, own_str, opp.strength, &opp.name, match_seed);
-        let result = with_beat_lib(|lib| auto_play_match_unified(lib, setup, &mut match_rng));
+        let result = auto_play_match(
+            &BeatLibrary::live(goat_match::sim::Temperament::from_seed(state.world_seed)),
+            setup,
+            &mut match_rng,
+        );
         let pc_goals = result
             .moments
             .iter()
@@ -1149,6 +1385,9 @@ pub fn play_match_start() -> String {
                     .to_string(),
             );
         }
+        if !league_match_due(s) {
+            return Err("No league fixture this week — use Auto-advance or Train.".to_string());
+        }
         if s.pc_suspension_matches_remaining(LEAGUE_COMPETITION_ID) > 0 {
             return Err(
                 "You are suspended — skip the match to serve the ban (bible AC-06).".to_string(),
@@ -1178,7 +1417,11 @@ pub fn play_match_start() -> String {
         let match_seed = world_seed ^ ((season as u64) << 32) ^ (round as u64) ^ 0xc0ffee;
         let mut rng = GoatRng::new(match_seed);
         let setup = build_match_setup(s, own_str, opp.strength, &opp.name, match_seed);
-        let ms = with_beat_lib(|lib| start_match_unified(lib, setup, &mut rng));
+        let ms = start_match(
+            &BeatLibrary::live(goat_match::sim::Temperament::from_seed(s.world_seed)),
+            setup,
+            &mut rng,
+        );
         Ok(ActiveMatchSession {
             state: ms,
             rng,
@@ -1214,6 +1457,14 @@ pub fn play_match_choice(idx: usize) -> String {
         return err_json("no interactive match in progress — call play_match_start first");
     };
 
+    if session
+        .state
+        .current_beat()
+        .is_some_and(|b| idx >= b.choices.len())
+    {
+        *ACTIVE_MATCH.lock().unwrap() = Some(session);
+        return err_json("choice unavailable");
+    }
     session.state =
         with_beat_lib(|lib| advance_beat(session.state.clone(), idx, lib, &mut session.rng));
 
@@ -1390,6 +1641,12 @@ pub fn season_end() -> String {
     if state.season_round < ROUNDS_PER_SEASON as u32 {
         set_state(state);
         return err_json("the season isn't over yet — play out the remaining rounds");
+    }
+
+    if state.pc_season_banked || state.pc_retired {
+        let snap = build_snapshot(&state);
+        set_state(state);
+        return serde_json::json!({ "text": "This season has already been processed.", "state": snap }).to_string();
     }
 
     let season_goals = state.pc_season_goals;

@@ -23,8 +23,8 @@ use goat_match::{
 };
 use goat_rng::{GoatRng, RngSource};
 use goat_traits::PlayerTraits;
-
 const BEATS_JSON: &str = include_str!("../../../beats.json");
+
 use goat_world::{
     fixture_for_round, rest_weeks_after_round, round_fixtures, sim_team_match_shared,
     week_ends_after_round, world::WorldGenesis, Table, BASE_CAREER_YEAR, ROUNDS_PER_SEASON,
@@ -230,6 +230,7 @@ fn scan_star_seed(limit: u64, sim_pos: SimPos) -> Option<u64> {
     let choices = CreationChoices {
         name: "Prospect".into(),
         primary_position: sim_pos.to_position(),
+        primary_role: None,
         nationality: "England".to_string(),
         club: "Leeds United".to_string(),
     };
@@ -299,6 +300,7 @@ fn main() {
         let choices = CreationChoices {
             name: "Striker".into(),
             primary_position: PrimaryPosition::ST,
+            primary_role: None,
             nationality: "Brazilian".to_string(),
             club: "Riverside Town".to_string(),
         };
@@ -409,6 +411,7 @@ fn main() {
         let choices = CreationChoices {
             name: "Tung".into(),
             primary_position: PrimaryPosition::ST,
+            primary_role: None,
             nationality: "England".to_string(),
             club: world.clubs[pc_club_id].name.clone(),
         };
@@ -703,6 +706,7 @@ fn main() {
         let choices = CreationChoices {
             name: "Striker".into(),
             primary_position: PrimaryPosition::ST,
+            primary_role: None,
             nationality: "Brazilian".to_string(),
             club: "Riverside Town".to_string(),
         };
@@ -986,6 +990,7 @@ fn main() {
         let choices = CreationChoices {
             name: "X".into(),
             primary_position: sim_pos.to_position(),
+            primary_role: None,
             nationality: "England".to_string(),
             club: "Leeds United".to_string(),
         };
@@ -1033,6 +1038,7 @@ fn main() {
     let choices = CreationChoices {
         name: "Tung".into(),
         primary_position: sim_pos.to_position(),
+        primary_role: None,
         nationality: "England".to_string(),
         club: world.clubs[pc_club_id].name.clone(),
     };

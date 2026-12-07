@@ -13,6 +13,7 @@ fn state() -> WorldState {
             seed: 42,
             choices: CreationChoices {
                 name: "Calendar".into(),
+                primary_role: None,
                 primary_position: PrimaryPosition::ST,
                 nationality: "England".into(),
                 club: "Test".into(),

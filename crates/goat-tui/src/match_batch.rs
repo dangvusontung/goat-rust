@@ -105,6 +105,7 @@ fn main() {
         let (_, position, role) = POSITIONS[pos_idx];
 
         let choices = CreationChoices {
+            primary_role: None,
             name: "Batch".into(),
             primary_position: position,
             nationality: "Brazilian".to_string(),

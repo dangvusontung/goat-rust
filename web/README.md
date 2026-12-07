@@ -30,8 +30,10 @@ Then open <http://localhost:8000>.
 
 1. Pick a seed, player name, position, then nation → league → club.
 2. **Start career** begins season 1.
-3. Each round: **Train** (once per week), then **Play Match** (interactive,
-   beat-by-beat choices) or **Skip Match** (auto-sim).
+3. In a league match week, use **Train** (once per week), then **Play Match**
+   (interactive) or **Skip Match** (auto-sim). During a break, use **Auto-advance**
+   to train through idle weeks until a match is due or an event interrupts.
+   It never plays a match or consumes the next match week.
 4. After 38 rounds: **Season End**, then **Next Season** (resolves
    promotion/relegation for your nation).
 5. **Save** stores the career in `localStorage` (base64); **Load** restores it.

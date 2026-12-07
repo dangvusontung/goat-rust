@@ -64,6 +64,24 @@ check('new game opens in pre-season', st.pre_season === true && st.pre_season_we
   const r = parse(goat.rest_week(), 'rest_week');
   check('rest week ticks one pre-season week', r.state.pre_season_week === 1);
 
+  // Fast-forward is a competition-season tool — pre-season weeks tick one at a time.
+  const ff = parse(goat.advance_weeks(2), 'advance_weeks (pre-season)');
+  check(
+    'advance_weeks defers during pre-season',
+    ff.text.includes('Pre-season weeks tick one at a time'),
+  );
+
+  // Routine picker data + set (visible in every snapshot afterwards).
+  const attrs = parse(goat.get_attrs(), 'get_attrs');
+  check('get_attrs returns 30 attributes', attrs.length === 30);
+  const sr = parse(goat.set_routine([2, 9, 12, 14, 0, 1], 2), 'set_routine');
+  check(
+    'routine set with 4-attr cap + intensity',
+    sr.state.routine_text.includes('[High]') &&
+      (sr.state.routine_text.match(/,/g) || []).length === 3,
+  );
+  console.log(`  routine: ${sr.state.routine_text}`);
+
   let t = r;
   while (t.state.pre_season) t = parse(goat.train(), 'train (pre-season)');
   check('pre-season ends after the 7-week lead', t.state.pre_season === false);
@@ -98,14 +116,41 @@ for (const row of st.table.slice(0, 3)) {
   );
 }
 
+// ── Auto-advance (in-season): ticks week-by-week in Rust until a match is due
+{
+  const aa = parse(goat.auto_advance(), 'auto_advance');
+  check('auto-advance stops at a due match', aa.stop_reason === 'match_due');
+  check('auto-advance does not spend a due match week', aa.weeks_advanced === 0);
+  check(
+    'auto-advance reports the next round',
+    aa.text.includes('match due: Round 2/38'),
+  );
+  check('auto-advance does not play the round', aa.state.season_round === 1);
+  console.log(`  ${aa.text.split('\n')[0]}`);
+}
+
 // ── Rest of the season: train() + skip_match() per round ────────────────────
 let alreadyTrainedSeen = false;
-while (!st.season_over) {
+let advancedAcrossBreak = false;
+for (let step = 0; !st.season_over && step < 60; step++) {
+  if (!st.match_due) {
+    const early = JSON.parse(goat.play_match_start());
+    check('interactive match blocked on a break week', !!early.error);
+    const m = parse(goat.skip_match(), 'skip during break');
+    check('skip cannot play the next round early', m.state.season_round === st.season_round);
+    const aa = parse(goat.auto_advance(), 'advance across break');
+    advancedAcrossBreak ||= aa.weeks_advanced > 0;
+    check('idle weeks advance without playing a round',
+      aa.state.pre_season_week > st.pre_season_week && aa.state.season_round === st.season_round);
+    if (aa.state.match_due) check('next match week still allows training', !aa.state.trained_this_week);
+    st = aa.state;
+    continue;
+  }
   const t = parse(goat.train(), 'train');
   if (t.text.includes('already trained')) alreadyTrainedSeen = true;
-  const m = parse(goat.skip_match(), 'skip_match');
-  st = m.state;
+  st = parse(goat.skip_match(), 'skip_match').state;
 }
+check('auto-advance spends at least one idle week', advancedAcrossBreak);
 check('38 rounds played', st.season_round === 38);
 check('season flagged over', st.season_over === true);
 check('already-trained guard fired at least once', alreadyTrainedSeen);
@@ -117,6 +162,8 @@ console.log(
 const se = parse(goat.season_end(), 'season_end');
 console.log('  season_end:');
 for (const line of se.text.split('\n')) console.log(`   ${line}`);
+const seAgain = parse(goat.season_end(), 'repeat season_end');
+check('season end cannot be processed twice', seAgain.text.includes('already been processed'));
 
 const ns = parse(goat.start_next_season(), 'start_next_season');
 console.log('  start_next_season:');

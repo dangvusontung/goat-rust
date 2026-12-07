@@ -24,11 +24,13 @@ pub mod match_model;
 pub mod medical;
 pub mod player;
 pub mod positions;
+pub mod promise;
 pub mod roles;
 pub mod staff;
 pub mod state;
 pub mod tactical;
 pub mod tactical_identity;
+pub mod team;
 pub mod tuning;
 pub mod week;
 

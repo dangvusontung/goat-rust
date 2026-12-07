@@ -157,6 +157,27 @@ role_rating(role) = Σ ( weight(role, attr) × attr_value ) × familiarity(role)
 
 **Reinvention.** Coaches reposition you across a career; your attributes migrate through retraining, and the late-career physical decline *forces* reinvention (the classic winger → deep playmaker, striker → second striker / false 9 arc). The role system makes this a first-class, emergent story beat rather than a stat penalty.
 
+#### Playing multiple positions
+
+**Design decision · 2026-12-06 · pending implementation.** One player can play multiple outfield positions across all three families. In the same season a striker (ST) can also play left midfield (LM) and left back (LB), then return to ST. A trial at another position preserves the player's existing strengths and role familiarity.
+
+Keep three things distinct.
+
+- **Primary position** shapes the player's starting profile. A match assignment leaves it unchanged.
+- **Assigned position** identifies where the coach fields the player that day, including the side. LM and LB are left-sided assignments within the existing WM and FB categories respectively.
+- **Assigned role** describes the tactical job at that position. The same attributes and accumulated role familiarity determine how well the player fits the job.
+
+From the first season, the player can ask to try another position. The coach can agree, explain a refusal or offer a substitute appearance there. Playing and training build familiarity with the role practiced. See [match assignment rules](MATCH.md#multi-position-match-assignments).
+
+#### Player initiative from season one
+
+**Approved directions · pending implementation.** Both decisions are available while keeping the same position and role.
+
+- **Request tactical responsibility.** Ask the coach for a specific freedom or duty. Teammates adjust their runs and cover during the trial. The coach can expand, restrict or withdraw the assignment based on its effect on the team. The player can ask to hand it back.
+- **Build a partnership.** Invite a teammate to spend limited practice time together and ask the coach for a joint appearance. The coach retains lineup authority. How the pair plays together can affect future selection and the player's reasons to stay at the club.
+
+See [match trials](MATCH.md#tactical-responsibility-and-partnerships) and [career decisions](BRD_CAREER_SERVICES.md#9-chủ-động-từ-mùa-đầu).
+
 ### 5.3 Player Generation
 Talent is **fully random**, generated through a pipeline:
 
