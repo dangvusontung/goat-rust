@@ -473,6 +473,7 @@ fn full_season_and_season_end_flow() {
 
     let mut snap = api::get_state().expect("state after new_game");
     let rounds = snap.rounds_per_season;
+    assert_eq!(api::apply_season_end().career_seasons, snap.career_seasons);
     for round in 0..rounds {
         api::advance_week();
         let (s, _) = api::play_round(false);
@@ -1010,4 +1011,27 @@ fn async_world_summaries_keep_the_active_game_readable() {
         }
         worker.join().unwrap();
     });
+}
+
+#[test]
+fn concurrent_rounds_and_readers_share_one_active_game() {
+    let _g = serial();
+    api::new_game(NAME.into(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO, None);
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..4 {
+                    api::play_round(false);
+                }
+            });
+        }
+        start.wait();
+        for _ in 0..4 {
+            assert!(api::get_state().is_some());
+            assert!(!api::get_world_standings().is_empty());
+        }
+    });
+    assert_eq!(api::get_state().unwrap().season_round, 8);
 }

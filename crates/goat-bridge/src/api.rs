@@ -114,11 +114,14 @@ fn set_state(s: WorldState) {
     *GAME.lock().expect("state lock poisoned") = Some(s);
 }
 
-fn take_state() -> WorldState {
-    GAME.lock()
-        .expect("state lock poisoned")
-        .take()
-        .expect("game not initialised")
+/// Keep the game locked until the caller puts the reduced state back in the slot.
+fn lock_for_update() -> (
+    std::sync::MutexGuard<'static, Option<WorldState>>,
+    WorldState,
+) {
+    let mut game = GAME.lock().expect("state lock poisoned");
+    let state = game.take().expect("game not initialised");
+    (game, state)
 }
 
 struct ActiveMatchSession {
@@ -868,13 +871,13 @@ fn build_peers(world_seed: u64, nationality: &str) -> Vec<PeerState> {
 
 /// Advance one training week. Returns updated state.
 pub fn advance_week() -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let pc_id = state.pc_player_id.unwrap_or(0);
     let view = state.players.snapshot(pc_id);
     let seed = (view.age_weeks as u64).wrapping_mul(6364136223846793005);
     let state = reduce(state, Intent::AdvanceWeek, &mut GoatRng::new(seed));
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
@@ -906,7 +909,7 @@ fn current_week_has_pending_match(state: &WorldState) -> bool {
 /// "train, then play this week's match" flow — only unbounded multi-week
 /// skips past an unresolved fixture are blocked.
 pub fn advance_weeks(n: u32) -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let pending = current_week_has_pending_match(&state);
     let effective_n = if pending {
         if state.pc_week_training_done {
@@ -932,7 +935,7 @@ pub fn advance_weeks(n: u32) -> GoatGameState {
         snap.last_events
             .push("Play this week's match(es) to keep fast-forwarding.".to_string());
     }
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
@@ -952,10 +955,10 @@ pub fn set_routine(attr_ids: Vec<u8>, intensity: u8) -> GoatGameState {
         focus_attrs,
         intensity,
     };
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(state, Intent::SetRoutine { routine }, &mut GoatRng::new(0));
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
@@ -964,27 +967,27 @@ pub fn set_routine(attr_ids: Vec<u8>, intensity: u8) -> GoatGameState {
 
 /// Set the development-investment level (0..=3).
 pub fn set_dev_investment(level: u8) -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(
         state,
         Intent::SetDevInvestment { level },
         &mut GoatRng::new(0),
     );
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
 /// Invest `amount` (£k) into the player's business.
 pub fn invest_in_business(amount: i64) -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(
         state,
         Intent::InvestInBusiness { amount },
         &mut GoatRng::new(0),
     );
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
@@ -992,63 +995,63 @@ pub fn invest_in_business(amount: i64) -> GoatGameState {
 /// season end. `season_bonus` is computed by the caller from the season's
 /// outcome.
 pub fn settle_season_economy(season_bonus: i64) -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(
         state,
         Intent::SettleSeasonEconomy { season_bonus },
         &mut GoatRng::new(0),
     );
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
 /// Set marketability (0–100) — gates which sponsor tiers are reachable.
 pub fn set_marketability(value: i32) -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(
         state,
         Intent::SetMarketability { value },
         &mut GoatRng::new(0),
     );
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
 /// Sign a sponsor at `tier` (eligibility gated by marketability in the reducer).
 pub fn sign_sponsor(tier: u8) -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(state, Intent::SignSponsor { tier }, &mut GoatRng::new(0));
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
 /// Apply a life event to one relationship thread (0..=2) with the given delta.
 pub fn apply_life_event(thread: u8, delta: i32) -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(
         state,
         Intent::ApplyLifeEvent { thread, delta },
         &mut GoatRng::new(0),
     );
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
 /// Respond to a media flashpoint; `contrite` picks the tone (Character impact
 /// lives in the reducer).
 pub fn respond_to_media(contrite: bool) -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(
         state,
         Intent::RespondToMedia { contrite },
         &mut GoatRng::new(0),
     );
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
@@ -1261,11 +1264,11 @@ pub fn get_final_verdict() -> Vec<SchoolVerdictDto> {
 /// Auto-play or skip the current season round.
 pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
     let _ = interactive; // For now always auto-play (interactive beats need separate flow)
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
 
     if state.season_round >= ROUNDS_PER_SEASON as u32 {
         let snap = build_game_state(&state);
-        set_state(state);
+        *game = Some(state);
         return (
             snap,
             MatchResultDto {
@@ -1544,7 +1547,7 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
     }
 
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     (snap, match_dto)
 }
 
@@ -1821,10 +1824,10 @@ pub fn get_season_awards() -> Vec<AwardDto> {
 
 /// Apply end-of-season legacy update (call after rendering awards).
 pub fn apply_season_end() -> GoatGameState {
-    let state = take_state();
-    if state.pc_season_banked || state.pc_retired {
+    let (mut game, state) = lock_for_update();
+    if state.season_round < ROUNDS_PER_SEASON as u32 || state.pc_season_banked || state.pc_retired {
         let dto = build_game_state(&state);
-        set_state(state);
+        *game = Some(state);
         return dto;
     }
     let season_goals = state.pc_season_goals;
@@ -1934,13 +1937,13 @@ pub fn apply_season_end() -> GoatGameState {
     );
 
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
 /// Start the next season.
 pub fn start_next_season() -> GoatGameState {
-    let mut state = take_state();
+    let (mut game, mut state) = lock_for_update();
 
     // A3.3: promotion/relegation for the PC's nation at the season boundary —
     // the PC's league from the REAL played table (table_raw), the two sibling
@@ -2013,19 +2016,18 @@ pub fn start_next_season() -> GoatGameState {
         &mut GoatRng::new(0),
     );
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
 /// Accept a transfer offer identified by club_id.
 pub fn accept_transfer(club_id: u32, wage: i64, length: u32) -> GoatGameState {
     let club_id = club_id as usize;
-    let world_seed = with_state(|s| s.world_seed);
-    let world = get_world(world_seed);
+    let (mut game, state) = lock_for_update();
+    let world = get_world(state.world_seed);
     let club = &world.clubs[club_id];
     let div_idx = world.club_league(club_id);
-    let fee_bonus = (world.clubs[with_state(|s| s.pc_club_idx) as usize].strength as i64) * 3;
-    let state = take_state();
+    let fee_bonus = (world.clubs[state.pc_club_idx as usize].strength as i64) * 3;
     let state = reduce(
         state,
         Intent::ExecuteTransfer {
@@ -2041,16 +2043,16 @@ pub fn accept_transfer(club_id: u32, wage: i64, length: u32) -> GoatGameState {
         &mut GoatRng::new(0),
     );
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
 /// Agitate for a transfer (advance power ladder, burn rep).
 pub fn agitate_for_transfer() -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(state, Intent::AgitateForTransfer, &mut GoatRng::new(0));
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
@@ -2120,10 +2122,10 @@ pub fn get_peers() -> Vec<PeerDto> {
 
 /// Retire the player.
 pub fn retire() -> GoatGameState {
-    let state = take_state();
+    let (mut game, state) = lock_for_update();
     let state = reduce(state, Intent::Retire, &mut GoatRng::new(0));
     let snap = build_game_state(&state);
-    set_state(state);
+    *game = Some(state);
     snap
 }
 
@@ -2372,7 +2374,7 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
         let world = get_world(world_seed);
         // Apply results to world state.
         let gs = {
-            let state = take_state();
+            let (mut game, state) = lock_for_update();
             let div_clubs = live_league_clubs(&world, &state, div_idx);
             let old_cal_week = round_to_week(round.min(ROUNDS_PER_SEASON - 1));
             let all_fixtures =
@@ -2455,7 +2457,7 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
             }
 
             let snap = build_game_state(&state);
-            set_state(state);
+            *game = Some(state);
             snap
         };
 

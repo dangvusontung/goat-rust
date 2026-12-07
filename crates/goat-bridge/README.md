@@ -29,3 +29,7 @@ if the app loads a different library before full time.
 
 Standings, rival and other world-summary queries read a snapshot of the inputs
 and leave the active game accessible while computing their response.
+
+Career mutations hold the game lock until the reduced state is committed.
+Concurrent readers observe a complete state. Calling `apply_season_end` before
+all league rounds are played returns the current snapshot without banking.
