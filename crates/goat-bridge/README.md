@@ -33,3 +33,9 @@ and leave the active game accessible while computing their response.
 Career mutations hold the game lock until the reduced state is committed.
 Concurrent readers observe a complete state. Calling `apply_season_end` before
 all league rounds are played returns the current snapshot without banking.
+
+For native pitch requests, seed and pick return an object with `id`, `revision`,
+`tick` and `batch`. Undo returns the same three cursor fields. Echo the cursor
+on each pick, Undo or point query. Point queries still return an options array.
+A successful pick or Undo increments the revision even when Undo restores an
+earlier tick. A client using the previous JSON protocol must update its parser.

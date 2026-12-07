@@ -2645,7 +2645,7 @@ pub fn trial_contract(branch: u8) -> TrialView {
     v
 }
 
-/// Independent native pitch session. Requests use tick and session guards.
+/// Independent native pitch session. Requests echo the current session id, revision and replay tick.
 pub fn pitch_request(command: String) -> Result<String, String> {
     use goat_match::pitch2d::Match;
     use serde_json::{json, Value};
@@ -2653,6 +2653,7 @@ pub fn pitch_request(command: String) -> Result<String, String> {
         id: u64,
         game: Match,
         tick: usize,
+        revision: u64,
         previous: Option<(Match, usize)>,
     }
     static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -2666,22 +2667,30 @@ pub fn pitch_request(command: String) -> Result<String, String> {
             id,
             game,
             tick: batch.frames.len() - 1,
+            revision: 0,
             previous: None,
         });
-        return serde_json::to_string(&(id, batch)).map_err(|e| e.to_string());
+        return Ok(
+            json!({"id":id,"revision":0,"tick":batch.frames.len()-1,"batch":batch}).to_string(),
+        );
     }
     let s = guard.as_mut().ok_or("No session")?;
-    if v["id"] != s.id || v["tick"] != s.tick {
+    if v["id"] != s.id || v["revision"] != s.revision || v["tick"] != s.tick {
         return Err("Stale session".into());
     }
     if let Some(x) = v["x"].as_f64() {
         return Ok(json!(s.game.point_options(x, v["y"].as_f64().ok_or("Invalid y")?)).to_string());
     }
+    let revision = s
+        .revision
+        .checked_add(1)
+        .ok_or("Session revision exhausted")?;
     if v["undo"] == true {
         let (game, tick) = s.previous.take().ok_or("No previous decision")?;
         s.game = game;
         s.tick = tick;
-        return Ok(json!(tick).to_string());
+        s.revision = revision;
+        return Ok(json!({"id":s.id,"revision":revision,"tick":tick}).to_string());
     }
     let previous = (s.game.clone(), s.tick);
     let batch = s
@@ -2689,7 +2698,8 @@ pub fn pitch_request(command: String) -> Result<String, String> {
         .advance(Some(v.get("pick").ok_or("Missing action")?))?;
     s.previous = Some(previous);
     s.tick += batch.frames.len();
-    serde_json::to_string(&batch).map_err(|e| e.to_string())
+    s.revision = revision;
+    Ok(json!({"id":s.id,"revision":revision,"tick":s.tick,"batch":batch}).to_string())
 }
 
 #[cfg(test)]
