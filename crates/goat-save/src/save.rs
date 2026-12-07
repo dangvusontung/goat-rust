@@ -241,9 +241,8 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_name: view.name.clone(),
         pc_position: state.pc_position,
         // Zero was written by older saves. Country codes use the stable nation order plus one.
-        pc_nationality_idx: goat_world::names::NATIONS
-            .iter()
-            .position(|n| n.name == state.pc_nationality)
+        pc_nationality_idx: goat_world::nationalities()
+            .position(|name| name == state.pc_nationality)
             .map_or(0, |i| i as u8 + 1),
         pc_club_idx: state.pc_club_idx,
         pc_div_idx: state.pc_div_idx,
@@ -553,8 +552,8 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     let nationality = data
         .pc_nationality_idx
         .checked_sub(1)
-        .and_then(|i| goat_world::names::NATIONS.get(i as usize))
-        .map_or_else(|| world.nation_name(club.nation), |n| n.name)
+        .and_then(|i| goat_world::nationalities().nth(i as usize))
+        .unwrap_or_else(|| world.nation_name(club.nation))
         .to_owned();
     let primary_position =
         PrimaryPosition::from_u8(data.pc_position).unwrap_or(PrimaryPosition::ST);

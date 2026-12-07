@@ -16,6 +16,12 @@ pub mod history;
 pub mod manager;
 pub mod names;
 pub mod national_tournament;
+
+/// One-based line numbers are persisted in career saves. Append new entries only.
+/// The first 20 retain the legacy league-country IDs. Zero means use the club country.
+pub fn nationalities() -> impl Iterator<Item = &'static str> {
+    include_str!("nationalities.txt").lines()
+}
 pub mod population;
 pub mod promotion;
 pub mod rival;

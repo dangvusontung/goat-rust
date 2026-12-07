@@ -110,6 +110,20 @@ fn save_load_restores_potentials_from_seed() {
 }
 
 #[test]
+fn nationality_codes_fit_saves_and_preserve_legacy_ids() {
+    let names: Vec<_> = goat_world::nationalities().collect();
+    assert_eq!(names.len(), 254);
+    assert_eq!(
+        names.iter().collect::<std::collections::HashSet<_>>().len(),
+        names.len()
+    );
+    assert!(u8::try_from(names.len()).is_ok());
+    for (index, legacy) in goat_world::names::NATIONS.iter().enumerate() {
+        assert_eq!(names[index], legacy.name);
+    }
+}
+
+#[test]
 fn legacy_nationality_uses_the_saved_club_country() {
     let state = setup_state();
     let view = state.players.snapshot(state.pc_player_id.unwrap());

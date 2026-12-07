@@ -753,9 +753,8 @@ pub fn new_game(
 }
 
 pub fn list_nationalities() -> Vec<String> {
-    goat_world::names::NATIONS
-        .iter()
-        .map(|n| n.name.to_owned())
+    goat_world::nationalities()
+        .map(str::to_owned)
         .collect()
 }
 
@@ -775,7 +774,7 @@ pub fn new_game_with_nationality(
     // Find which division this club belongs to.
     let div_idx = world.club_league(club_id);
     let nationality = nationality
-        .filter(|name| goat_world::names::NATIONS.iter().any(|n| n.name == name))
+        .filter(|name| goat_world::nationalities().any(|n| n == name))
         .unwrap_or_else(|| world.nation_name(club.nation).to_string());
 
     let primary_position = PrimaryPosition::from_u8(position).unwrap_or(PrimaryPosition::ST);
