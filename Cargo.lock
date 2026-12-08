@@ -366,6 +366,7 @@ dependencies = [
  "goat-save",
  "goat-traits",
  "goat-world",
+ "miniz_oxide",
  "serde_json",
 ]
 

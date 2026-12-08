@@ -258,3 +258,41 @@ Cue and action list matched on every paired seed. The recycle control confirms t
 Module goat_match::pitch2d chạy trận 90 phút và pha luyện qua WebAssembly. API và cách build tại [bản thử 2D](../spikes/005-match-2d/README.md). Module độc lập với luồng sự nghiệp và không thay đổi save.
 
 Sân 2D có năm loại bóng chết, tự thực hiện sau 8 giây trận. Xem chi tiết trong README bản thử.
+
+### Bài sân tập 3 đánh 2 ở biên
+
+Trong pitch_request, gửi seed và training=true cùng wideMode là defend, attackPress hoặc attackCover. Đổi phía giữ seed và scenario để giữ nguyên đội hình và thế bóng. Lam có ba cầu thủ tấn công, San hô có hai hậu vệ và thủ môn. Hậu vệ gần bóng áp sát hoặc che góc vào giữa. Đồng đội bọc lót cân nhắc vị trí và hướng chạy của người có khả năng nhận bóng. Lựa chọn phía tấn công đặt cách di chuyển mở đầu của hậu vệ trong tối đa 4,4 giây. Căng ngang sệt dùng cơ chế bay, đón và cắt bóng của pitch2d. Lượt kết thúc khi phòng ngự giành bóng, bóng chết hoặc sau 45 giây. Batch trả finished=true ở cuối lượt.
+
+See the [11v11 match simulation technical design](PITCH-11V11-DESIGN.md) for team AI, refereeing, replay and underdog win-rate calibration.
+
+### Pitch compatibility fixtures
+
+Seed requests can explicitly select the legacy simulator with `"engineVersion":1`.
+Omitting the field selects the same simulator. Unsupported versions return an
+error before replacing the active session. Legacy full-time shot and score
+fixtures are in `crates/goat-match/tests/pitch_legacy.rs`. The separate
+`tests/fixtures/report_oracles.json` in that crate records hand-counted
+expectations for the proposed match report.
+
+Explicit version 2 enables experimental 50-frame batches. A client may request
+continuation when a batch has neither a decision nor a terminal marker.
+
+### Version-two pitch and reports
+
+In Flutter, open the pitch screen and choose **Match options → 11v11 preview**. The bridge accepts an explicit `engineVersion: 2` on the seed request. Continue with the returned session ID and `endTick` while the batch has no decision and is live. A batch contains at most 50 frames. A frame's period clock is independent of the client cursor. A stale tick on the current ID can be recovered with `sync: true`. A new seed replaces the active session.
+
+**Match history** opens saved full-time statistics and the committed All Actions and Highlights timelines. Completed matches use one atomically replaced GP02 file per ID. The replay rebuilds from the stored starting lineup and commands. Undo retracts a saved branch. The central-turnover exercise is available in Training as **Số 6 · Mất bóng ở trung lộ**. Switch team perspective before choosing whether to hold or run. The separate career Match tab uses its original simulation.
+
+Run the study and inspect its release gates in [the evaluation notes](analysis/pitch-11v11/NOTES.md).
+
+A mobile seed may request `shortClock: true` on either match engine. Each regulation half then contains 450 physical ticks at the standard 5 Hz. Display clock units advance 30 times faster. Checkpoints preserve the clock policy, and saved reports use the same scale for event labels. Training and the full-length calibration fixtures use their own clocks. The full-length outcome distribution does not establish the short format’s scoring distribution.
+
+At normal mobile playback speed, automatic restarts wait four simulation ticks (0.8 seconds). A goal celebration waits eight ticks (1.6 seconds) before kickoff. Both intervals freeze the match clock. An explicitly requested substitution can keep playback paused until the user resumes.
+
+In mobile full-pitch defensive decisions, choosing the offside trap sends the available back four toward a shared higher line for up to 12 ticks. Possession changes and restarts cancel the order. A pass is judged using the line at release and the receiver's later involvement. An onside run can beat the trap.
+
+Mobile receiver commands predict a pass into stride using runner velocity, travel time, passing skill and ball control. The through-ball planner ranks open lanes using the runner’s direction, passing distance and control under pressure. Coordinate commands retain the specified meeting point as their intended target. Execution error and defensive contact are resolved afterward.
+
+In both mobile engines an unattended pass keeps its momentum past the meeting point. The loose ball slows through friction until a player reaches it, it comes to rest, or it crosses a boundary.
+
+Mobile ground passes lose 1.0 m/s of speed each second from release. A weak pass can stop short of the intended destination. A lead pass uses the receiver’s velocity projected toward the target, acceleration rating and fatigue-adjusted running speed to estimate arrival. The feet-pass forecast briefly extrapolates the last movement tick’s acceleration or braking, bounded by runner speed. Lofted flight uses its separate aerial model.

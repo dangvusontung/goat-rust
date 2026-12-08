@@ -2647,6 +2647,90 @@ pub fn trial_contract(branch: u8) -> TrialView {
     v
 }
 
+// The selected outfield slot receives the career player.
+pub(crate) fn pitch_lineup(seed: u32, controlled: usize, state: Option<&WorldState>) -> Vec<goat_core::player::PlayerView> {
+    use goat_world::population;
+    let world_seed = state.map_or(u64::from(seed), |s| s.world_seed);
+    let world = get_world(world_seed);
+    let own = state.map_or(0, |s| s.pc_club_idx as usize);
+    let opponent = state
+        .and_then(|s| {
+            let division = s.pc_div_idx as usize;
+            let clubs = live_league_clubs(&world, s, division);
+            goat_world::fixture_for_round(
+                world_seed,
+                s.season_number.max(1),
+                division,
+                &clubs,
+                own,
+                (s.season_round as usize).min(ROUNDS_PER_SEASON - 1),
+            )
+            .map(|f| if f.home == own { f.away } else { f.home })
+        })
+        .unwrap_or(if own == 0 { 1 } else { 0 });
+    let weeks = state.map_or(0, |s| s.pc_epoch_day / 7);
+    let pop = population::genesis(world_seed, &world);
+    let mut roster = Vec::with_capacity(22);
+    for club in [own, opponent] {
+        let mut squad: Vec<_> = (0..pop.len())
+            .filter(|&i| pop.club[i] as usize == club && !pop.is_retired(i, weeks))
+            .collect();
+        for slot in 0..11 {
+            if club == own && slot == controlled {
+                if let Some(pc) =
+                    state.and_then(|s| s.pc_player_id.map(|id| s.players.snapshot(id)))
+                {
+                    roster.push(pc);
+                    continue;
+                }
+            }
+            let group = match slot {
+                0..=4 => 0,
+                5..=7 => 1,
+                _ => 2,
+            };
+            let candidate = squad
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &i)| (pop.position[i] == group, pop.current_ovr(i, weeks)))
+                .map(|(n, _)| n);
+            let player = candidate
+                .and_then(|n| {
+                    let i = squad.swap_remove(n);
+                    pop.promote(
+                        i,
+                        weeks,
+                        goat_world::history::name_from_seed(pop.seed[i]),
+                        &world,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    // Older saves can outlive the genesis squad. Fill the empty place
+                    // with a deterministic club-trained player for this exhibition.
+                    let key =
+                        world_seed ^ ((club as u64) << 32) ^ ((weeks as u64) << 8) ^ slot as u64;
+                    goat_core::generation::generate_player_biased(
+                        key,
+                        &CreationChoices {
+                            name: goat_world::history::name_from_seed(key),
+                            primary_position: [
+                                PrimaryPosition::CB,
+                                PrimaryPosition::CM,
+                                PrimaryPosition::ST,
+                            ][group as usize],
+                            primary_role: None,
+                            nationality: world.nation_name(world.clubs[club].nation).into(),
+                            club: world.clubs[club].name.clone(),
+                        },
+                        Some(&world.clubs[club].tactical_identity),
+                    )
+                });
+            roster.push(player);
+        }
+    }
+    roster
+}
+
 /// Independent native pitch session. Requests use tick and session guards.
 pub fn pitch_request(command: String) -> Result<String, String> {
     use goat_match::pitch2d::Match;
@@ -2654,41 +2738,262 @@ pub fn pitch_request(command: String) -> Result<String, String> {
     struct Session {
         id: u64,
         game: Match,
+        match_id: String,
+        names: Vec<String>,
+        revision: u64,
+        ratings: Vec<[i32; 4]>,
+        saved_dir: Option<String>,
         tick: usize,
-        previous: Option<(Match, usize)>,
+        initial: Option<Match>,
+        commands: Vec<Value>,
+        previous: Option<(Match, usize, usize)>,
     }
     static SESSION: Mutex<Option<Session>> = Mutex::new(None);
     let v: Value = serde_json::from_str(&command).map_err(|e| e.to_string())?;
     let mut guard = SESSION.lock().map_err(|_| "Session locked")?;
+    if let Some(dir) = v["historyDir"].as_str() {
+        if v["listReports"] == true {
+            return crate::pitch_history::list(dir);
+        }
+        if let Some(id) = v["replayReport"].as_str() {
+            let report: Value = serde_json::from_str(&crate::pitch_history::load(dir, id)?)
+                .map_err(|e| e.to_string())?;
+            let (actions, teams) = crate::pitch_history::replay(&report)?;
+            return Ok(json!({"teams":teams,"actions":actions}).to_string());
+        }
+        if let Some(id) = v["loadReport"].as_str() {
+            return crate::pitch_history::load(dir, id);
+        }
+    }
     if let Some(seed) = v["seed"].as_u64() {
+        if v.get("engineVersion")
+            .is_some_and(|version| !matches!(version.as_u64(), Some(1 | 2)))
+        {
+            return Err("Unsupported pitch engine version".into());
+        }
         let id = guard.as_ref().map_or(1, |s| s.id + 1);
-        let mut game = Match::new(seed as u32, true, None);
+        let demo = match v.get("shortDemo").and_then(Value::as_str) {
+            None => None,
+            Some("hold") => Some(false),
+            Some("run") => Some(true),
+            Some(_) => return Err("Unknown short demo".into()),
+        };
+        if demo.is_some() && v["training"] == true {
+            return Err("Short demo has its own clock".into());
+        }
+        let mut game = Match::new(seed as u32, true, demo);
+        if v["mobileRules"]==true {game.enable_mobile_rules();}
+        if v["shortClock"]==true && v["training"]!=true && demo.is_none() {game.enable_short_clock();}
+        if v["engineVersion"] == 2 {
+            game.enable_version_two();
+        }
+        let controlled = match v.get("role").and_then(Value::as_str).unwrap_or("forward") {
+            "forward" => 9,
+            "midfielder" => 6,
+            "defender" => 2,
+            _ => return Err("Unknown pitch role".into()),
+        };
+        game.set_controlled_outfielder(controlled)?;
+        if v["training"] == true {
+            game.enable_training();
+        }
+        let wide_mode = v["wideMode"].as_str();
+        let controlled = match wide_mode {
+            Some("central") if v["training"] == true && v["engineVersion"] == 2 => {
+                game.enable_central_training()
+            }
+            None => controlled,
+            Some(mode @ ("defend" | "attackPress" | "attackCover")) if v["training"] == true => {
+                game.enable_wide_training(mode == "defend", mode == "attackCover")
+            }
+            _ => return Err("Unknown wide training mode".into()),
+        };
+        let roster_slot = if wide_mode.is_some_and(|m| m != "central") {
+            8
+        } else {
+            controlled
+        };
+        let roster = match v
+            .get("scenario")
+            .and_then(Value::as_str)
+            .unwrap_or("career")
+        {
+            "career" => {
+                let active = GAME.lock().map_err(|_| "Career locked")?;
+                let saved = if active.is_none() {
+                    v["savePath"]
+                        .as_str()
+                        .and_then(|path| goat_save::save::load_from_file(path).ok())
+                        .map(|data| {
+                            goat_save::save::to_world_state(&data, &get_world(data.world_seed))
+                        })
+                } else {
+                    None
+                };
+                pitch_lineup(seed as u32, roster_slot, active.as_ref().or(saved.as_ref()))
+            }
+            mode @ ("strongWeak" | "strongStrong") => {
+                let mut roster = pitch_lineup(seed as u32, roster_slot, None);
+                crate::pitch_fixture::set_strength(
+                    &mut roster,
+                    [85, if mode == "strongWeak" { 35 } else { 85 }],
+                );
+                roster
+            }
+            _ => return Err("Unknown pitch scenario".into()),
+        };
+        for (slot, player) in roster.iter().enumerate() {
+            game.set_player(slot, player);
+        }
+        let names: Vec<_> = roster.iter().map(|p| &p.name).collect();
+        let ratings: Vec<_> = roster
+            .iter()
+            .map(|player| {
+                [
+                    AttrId::SprintSpeed,
+                    AttrId::ShortPassing,
+                    AttrId::Finishing,
+                    AttrId::Reactions,
+                ]
+                .map(|attr| player.current[attr as usize].to_int())
+            })
+            .collect();
+        let mut history_ratings = ratings.clone();
+        let mut history_names: Vec<_> = roster.iter().map(|p| p.name.clone()).collect();
+        if v["engineVersion"] == 2 && v["training"] != true {
+            let mut reserves = pitch_lineup((seed as u32).wrapping_add(1), roster_slot, None);
+            match v["scenario"].as_str() {
+                Some("strongWeak") => crate::pitch_fixture::set_strength(&mut reserves, [85, 35]),
+                Some("strongStrong") => crate::pitch_fixture::set_strength(&mut reserves, [85, 85]),
+                _ => (),
+            }
+            for team in 0..2 {
+                for role in [0, 2, 4, 6, 7, 9, 10] {
+                    let player = &reserves[11 * team + role];
+                    game.register_reserve(team, player)?;
+                    history_names.push(player.name.clone());
+                    history_ratings.push(
+                        [
+                            AttrId::SprintSpeed,
+                            AttrId::ShortPassing,
+                            AttrId::Finishing,
+                            AttrId::Reactions,
+                        ]
+                        .map(|attr| player.current[attr as usize].to_int()),
+                    );
+                }
+            }
+        }
+        let initial = (v["engineVersion"] == 2 && v["training"] != true).then(|| game.clone());
         let batch = game.advance(None)?;
         *guard = Some(Session {
             id,
             game,
             tick: batch.frames.len() - 1,
             previous: None,
+            ratings: history_ratings,
+            names: history_names,
+            initial,
+            commands: Vec::new(),
+            revision: 0,
+            saved_dir: None,
+            match_id: format!(
+                "{}-{id}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_nanos()
+            ),
         });
-        return serde_json::to_string(&(id, batch)).map_err(|e| e.to_string());
+        return serde_json::to_string(&(id, batch, names, ratings, controlled))
+            .map_err(|e| e.to_string());
     }
     let s = guard.as_mut().ok_or("No session")?;
+    if v["id"] == s.id && v["sync"] == true {
+        let mut state = s
+            .game
+            .cursor_state(s.tick)
+            .ok_or("Unsupported legacy sync")?;
+        let ids = state["identities"].as_array().ok_or("Missing lineup")?;
+        let names: Vec<_> = ids
+            .iter()
+            .map(|id| &s.names[id.as_u64().unwrap() as usize])
+            .collect();
+        let ratings: Vec<_> = ids
+            .iter()
+            .map(|id| s.ratings[id.as_u64().unwrap() as usize])
+            .collect();
+        state["names"] = json!(names);
+        state["ratings"] = json!(ratings);
+        return Ok(state.to_string());
+    }
     if v["id"] != s.id || v["tick"] != s.tick {
         return Err("Stale session".into());
+    }
+    if let Some(team) = v["bench"].as_u64() {
+        let reserves: Vec<_> = s
+            .game
+            .reserves_for(team as usize)
+            .into_iter()
+            .map(|id| json!({"id":id,"name":s.names[id]}))
+            .collect();
+        return Ok(json!(reserves).to_string());
+    }
+    if let Some(slot) = v["substitute"].as_u64() {
+        let reserve = v["reserve"].as_u64().ok_or("Missing reserve")? as usize;
+        let before = (s.game.clone(), s.tick, s.commands.len());
+        s.game.substitute(slot as usize, reserve)?;
+        s.commands
+            .push(json!({"tick":s.tick,"substitute":slot,"reserve":reserve}));
+        s.previous = Some(before);
+        return Ok(
+            json!({"id":reserve,"name":s.names[reserve],"ratings":s.ratings[reserve]}).to_string(),
+        );
+    }
+    if v["saveReport"] == true {
+        if !s.game.is_report_ready() {
+            return Err("Match has no full-time report".into());
+        }
+        let report = json!({"version":2,"id":s.match_id,"revision":s.revision,"names":s.names,"firstHalfTicks":s.game.first_half_ticks(),"clockScale":s.game.clock_scale(),"deadSpans":s.game.dead_spans(),"initial":s.initial,"digest":s.game.state_digest().map_err(|e|e.to_string())?,"commands":s.commands,"teams":s.game.totals(),"actions":s.game.records(),"details":s.game.report_details()});
+        let dir = v["historyDir"]
+            .as_str()
+            .ok_or("Missing history directory")?;
+        crate::pitch_history::save(dir, &s.match_id, &report)?;
+        s.saved_dir = Some(dir.to_owned());
+        return Ok(report.to_string());
     }
     if let Some(x) = v["x"].as_f64() {
         return Ok(json!(s.game.point_options(x, v["y"].as_f64().ok_or("Invalid y")?)).to_string());
     }
     if v["undo"] == true {
-        let (game, tick) = s.previous.take().ok_or("No previous decision")?;
+        if s.previous.is_some() {
+            if let Some(dir) = &s.saved_dir {
+                crate::pitch_history::retract(dir, &s.match_id)?;
+                s.saved_dir = None;
+            }
+        }
+        let (game, tick, cursor) = s.previous.take().ok_or("No previous decision")?;
+        s.commands.truncate(cursor);
+        s.revision += 1;
         s.game = game;
         s.tick = tick;
         return Ok(json!(tick).to_string());
     }
-    let previous = (s.game.clone(), s.tick);
+    if v["continue"] == true {
+        if !s.game.can_continue() {
+            return Err("No training continuation pending".into());
+        }
+        let batch = s.game.advance(None)?;
+        s.tick += batch.frames.len();
+        return serde_json::to_string(&batch).map_err(|e| e.to_string());
+    }
+    let previous = (s.game.clone(), s.tick, s.commands.len());
     let batch = s
         .game
         .advance(Some(v.get("pick").ok_or("Missing action")?))?;
+    if s.initial.is_some() {
+        s.commands.push(json!({"tick":s.tick,"pick":v["pick"]}));
+    }
     s.previous = Some(previous);
     s.tick += batch.frames.len();
     serde_json::to_string(&batch).map_err(|e| e.to_string())

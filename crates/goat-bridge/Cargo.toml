@@ -9,6 +9,7 @@ name = "goat_bridge"
 
 [dependencies]
 serde_json = { workspace = true }
+miniz_oxide = "0.8.9"
 flutter_rust_bridge = "=2.9.0"
 goat-core   = { path = "../goat-core"   }
 goat-match  = { path = "../goat-match"  }

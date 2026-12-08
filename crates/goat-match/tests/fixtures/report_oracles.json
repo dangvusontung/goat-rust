@@ -1,0 +1,19 @@
+{
+  "central_sequence": {
+    "actions": [
+      {"id":1,"actor":"A","kind":"pass","receiver":"B","outcome":"complete","controller":"B"},
+      {"id":2,"actor":"B","kind":"carry","metres":7,"controller":"B"},
+      {"id":3,"actor":"B","kind":"step_over","opponent":"C","outcome":"failed","controller":"B"},
+      {"id":4,"actor":"B","kind":"take_on","opponent":"C","outcome":"failed","controller":"C","related":5},
+      {"id":5,"actor":"C","kind":"tackle","outcome":"won","controller":"C","related":4},
+      {"id":6,"actor":"C","kind":"pass","receiver":"D","outcome":"intercepted","controller":"A","related":7},
+      {"id":7,"actor":"A","kind":"interception","controller":"A","related":6}
+    ],
+    "blue":{"passes":1,"completed":1,"interceptions":1,"carry_metres":7},
+    "red":{"passes":1,"completed":0,"tackles_won":1}
+  },
+  "cross_shot_parry_corner": {
+    "sequence":["blue_cross","blue_first_time_shot","red_keeper_parry","goal_line_exit","blue_corner_award","corner_retake"],
+    "blue":{"passes":1,"completed":1,"shots":1,"on_target":1,"goals":0,"corners":1}
+  }
+}
