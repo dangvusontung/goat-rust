@@ -269,3 +269,7 @@ beats: edit `beats.json` following `docs/BEATS-AUTHORING-GUIDE.md`, then run
 4. The phase's playable gate works: state the exact `cargo run -p goat-tui` flow to try.
 5. No new dependencies, no floats in sim, no unsafe, no I/O in core, no logic in TUI.
 6. Short summary: what changed, which bible/tech-doc section it implements.
+
+## Nhật ký phát triển
+
+Ghi [nhật ký theo ngày](docs/devlog/) theo [quy tắc của repo](AGENTS.md).

@@ -739,6 +739,23 @@ impl LiveTeam {
             self.0.appearances[i].minutes += minutes;
         }
     }
+    pub fn cautions(&self, player: u32) -> u8 {
+        self.0
+            .active
+            .iter()
+            .find(|&&i| self.0.candidates[i].player == player)
+            .map_or(0, |&i| self.0.yellows[i])
+    }
+    pub fn caution(&mut self, player: u32) {
+        if let Some(&i) = self
+            .0
+            .active
+            .iter()
+            .find(|&&i| self.0.candidates[i].player == player)
+        {
+            self.0.yellows[i] += 1;
+        }
+    }
     pub fn dismiss(&mut self, player: u32, minute: u8) {
         if let Some(i) = self
             .0

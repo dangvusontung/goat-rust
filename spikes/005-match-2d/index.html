@@ -1,0 +1,276 @@
+<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>GOAT · Trận đấu 2D</title>
+<style>
+body{margin:2vh auto;padding:0 12px;max-width:min(1040px,94vh);background:#101820;color:#eff5fc;font:15px system-ui}header,nav,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between;color:#b0c5d1;font-size:12px;letter-spacing:1px}section{text-align:center;padding:8px;font-size:clamp(17px,3vw,26px);font-weight:bold}strong{padding:0 14px}canvas{display:block;width:100%;border-radius:12px}input{width:100%;accent-color:#daff83;margin:12px 0}button,select{font:inherit;background:#263744;color:white;border:0;border-radius:7px;padding:8px;cursor:pointer}#toggle{background:#daff83;color:#101820;min-width:100px}footer{justify-content:space-between;padding-top:8px}small{color:#b0c5d1}time{font: bold 18px monospace;color:#daff83}
+
+[hidden]{display:none!important}#nickname{width:78px;background:#253441;color:#ffe16c;border:0;padding:6px;margin:0;font:inherit}#choices{justify-content:center;margin-bottom:8px}button[aria-pressed=true]{background:#ffe16c;color:#111}button:hover{outline:2px solid white}button:disabled{opacity:.5}#hint{text-align:center;margin:0 0 8px;color:#ffe16c}
+</style>
+<header><b>GOAT　/　TRẬN ĐẤU 2D</b><label>★ #10 <input id="nickname" value="Tùng" maxlength="10" aria-label="Tên của bạn"></label><button id="mode"></button><time id="clock"></time><button id="fresh">Trận mới ↻</button></header>
+<section><span style="color:#70bcff" id="blue"></span><strong id="result"></strong><span style="color:#ff917d" id="red"></span></section>
+<p id="hint"></p>
+<nav id="choices"><button id="runBtn">Chạy sau lưng trung vệ</button><button id="dropBtn">Lùi hỗ trợ</button><nav id="actions" hidden><select id="receiver" aria-label="Người nhận"></select><button id="sendPass">Chuyền</button><button id="through" style="color:#80efff">Chọc khe</button><button id="wallBtn" style="color:#ffb9ed">Bật tường 1–2</button><select id="route" aria-label="Hướng rê"></select><button id="dribble">Rê bóng</button><button id="shootBtn">Sút</button></nav><button id="again">↺ Chọn lại</button></nav>
+<div style="position:relative"><canvas id="field" width="1680" height="1080"></canvas><nav id="pointMenu" hidden style="position:absolute;background:#101820;padding:5px;border:1px solid #ffe16c;border-radius:10px;width:max-content;max-width:94%;gap:4px"></nav></div>
+<footer><b id="cue"></b><small id="stats"></small></footer>
+<input id="seek" type="range" min="0" max="27000" aria-label="Thời gian trận đấu">
+<nav><button id="toggle"></button><label id="assist"><input type="checkbox" id="autoBall" style="width:auto"> AI xử lý khi có bóng</label><button id="jump"></button><button id="back">−10 giây</button><select id="rate" aria-label="Tốc độ"><option>0.5×</option><option>1×</option><option selected>4×</option><option>12×</option><option>30×</option><option>60×</option></select><select id="moments" aria-label="Pha nổi bật"></select></nav>
+<script src="pitch-wasm.js"></script>
+<script src="adapter.js"></script>
+<script>
+const ctx=field.getContext('2d'), bg=document.createElement('canvas')
+bg.width=1680;bg.height=1080
+let c=bg.getContext('2d')
+function scale(){c.setTransform(15,0,0,15,52.5,30)}
+function circle(x,y,r,fill){c.beginPath();c.arc(x,y,r,0,2*Math.PI);if(fill){c.fillStyle=fill;c.fill()}c.stroke()}
+scale();c.fillStyle='#17483e';c.fillRect(-4,-2,113,72)
+for(let i=0;i<14;i++){c.fillStyle=i%2?'#287855':'#2d805c';c.fillRect(i*7.5,0,7.51,68)}
+c.strokeStyle='#d0ebda';c.lineWidth=.16;c.strokeRect(0,0,105,68);c.strokeRect(0,0,52.5,68);circle(52.5,34,9.15)
+for(let x of [0,105]){
+ c.save();c.translate(x,34);if(x)c.scale(-1,1)
+ c.strokeRect(0,-20.16,16.5,40.32);c.strokeRect(0,-9.16,5.5,18.32);c.strokeRect(-2,-3.66,2,7.32);circle(11,0,.16,'white')
+ c.beginPath();c.arc(11,0,9.15,-.926,.926);c.stroke();c.restore()
+}
+c=ctx
+let game,n=0,running=true,seed=42,last
+const stamp=k=>[Math.floor(k/300),Math.floor(k/5)%60].map(x=>String(x).padStart(2,'0')).join(':')
+const players='An Đức Nam Bình Hải Huy Minh Khoa Duy Tùng Sơn Long Trung Đạt Phúc Lâm Vũ Hoàng Khôi Tú Quân Bảo'.split(' ')
+let branch,limit,full,live
+function configure(training){
+ assist.hidden=training;actions.hidden=true;live=!training;limit=training?35:27000;seek.max=limit
+ mode.textContent=training?'Trận 90′':'Thử pha #10'
+ choices.hidden=hint.hidden=!training
+ moments.hidden=fresh.hidden=back.hidden=training
+ seek.disabled=toggle.disabled=training&&!branch
+ for(let o of rate.options)o.hidden=training&&parseFloat(o.value)>1
+}
+function trial(which){
+ if(live)full={game,n,speed:rate.value}
+ if(limit!==35)rate.value='1×'
+ runBtn.hidden=dropBtn.hidden=again.hidden=false;again.textContent="↺ Chọn lại";jump.hidden=true;branch=which;configure(true)
+ runBtn.setAttribute('aria-pressed',which==='run')
+ dropBtn.setAttribute('aria-pressed',which==='drop')
+ game=match(52,which||'run');n=0;running=!!which;last=null;draw()
+}
+function choose(pick){
+ if(!live)return trial(pick)
+ const d=game.decisions.findLast(a=>a.k<=n && (pick?!a.pick:a.pick&&a.pick!=="auto"))
+ if(!d)return
+ const prefix=game.decisions.filter(a=>a.k<d.k).map(a=>a.pick)
+ if(pick)game.resume(pick)
+ else {autoBall.checked=false;game=match(game.initial,null,prefix)}
+ n=d.k;running=!!pick;last=null;refresh()
+}
+runBtn.onclick=()=>choose('run');dropBtn.onclick=()=>choose('drop');again.onclick=()=>choose(null)
+mode.onclick=()=>{
+ if(live)return trial(null)
+ configure(false)
+ if(!full){rate.value='30×';start();return}
+ game=full.game;n=full.n;rate.value=full.speed;running=false;refresh()
+}
+nickname.oninput=()=>{players[9]=nickname.value.trim()||'Bạn';draw()}
+function start(){
+ configure(false);game=match(seed++,null,[]);n=0;running=true;last=null;refresh()
+}
+const labels={run:'Chạy sâu',drop:'Lùi hỗ trợ',forward:'Rê tiến',up:'Rê chéo lên ↑',down:'Rê chéo xuống ↓',retreat:'Rê lùi',shoot:'Sút'}
+const actionName=key=>key.type==='passTo'?'Chuyền → '+players[key.i]:key.type==='runTo'?'Chạy tới đây':key.type==='carryTo'?'Rê tới đây':labels[key]||(key.startsWith('wall')?'Bật tường với ':key.startsWith('lead')?'Chọc khe cho ':'Chuyền cho ')+players[Number(key.slice(4))]
+wallBtn.onclick=()=>choose('wall'+receiver.value.slice(4))
+through.onclick=()=>choose('lead'+receiver.value.slice(4))
+sendPass.onclick=()=>choose(receiver.value)
+dribble.onclick=()=>choose(route.value)
+shootBtn.onclick=()=>choose('shoot')
+let hitboxes=[],point
+function clearPoint(){point=null;pointMenu.hidden=true}
+function placeMenu(){
+ const w=field.clientWidth,h=field.clientHeight,m=pointMenu
+ const px=(point.x+3.5)*w/112,py=(point.y+2)*h/72
+ m.style.left=Math.max(0,Math.min(w-m.offsetWidth,px-m.offsetWidth/2))+'px'
+ m.style.top=(py>h/2?py-14-m.offsetHeight:py+14)+'px'
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){clearPoint();draw()}})
+field.onclick=e=>{
+ if(!live||n!==limit||limit===27000)return
+ clearPoint()
+ const rect=field.getBoundingClientRect()
+ const x=(e.clientX-rect.left)*112/rect.width-3.5,y=(e.clientY-rect.top)*72/rect.height-2
+ const hit=hitboxes.find(([i,bx,by,w,h])=>Math.abs(x-bx)<=w&&Math.abs(y-by)<=h)
+ if(hit && game.decisions.at(-1).options.includes('pass'+hit[0])){
+   receiver.value='pass'+hit[0];draw();return
+ }
+ if(x<0||x>105||y<0||y>68){draw();return}
+ const px=Math.max(1,Math.min(104,x)),py=Math.max(1,Math.min(67,y))
+ const options=game.pointOptions(px,py)
+ if(!options.length){draw();return}
+ point=options[0];pointMenu.replaceChildren()
+ for(const opt of [...options,null]){
+   const btn=document.createElement('button')
+   btn.textContent=opt?actionName(opt):'Hủy'
+   btn.onclick=()=>{clearPoint();if(opt)choose(opt);else draw()}
+   pointMenu.append(btn)
+ }
+ pointMenu.hidden=false;draw()
+}
+receiver.onchange=receiver.onfocus=()=>{clearPoint();draw()}
+
+function refresh(){
+ clearPoint()
+ const d=game.decisions.at(-1)
+ if(d?.kind==='ball'&&!d.pick){
+   receiver.replaceChildren(...d.targets.map(a=>new Option('#'+(a.i+1)+' '+players[a.i]+' · '+a.m+' m'+(a.lead?' ↗':'')+(a.wall?' · 1–2':''),'pass'+a.i)))
+   const preview=!!d.targets.length
+   receiver.disabled=sendPass.disabled=!preview
+   if(!preview)receiver.add(new Option('Không có người nhận',''))
+   route.replaceChildren(...d.options.filter(key=>labels[key]&&key!=='shoot').map(key=>new Option(labels[key],key)))
+   shootBtn.disabled=!d.options.includes('shoot')
+   shootBtn.textContent=(d.range>25?'Sút xa · ':'Sút · ')+Math.round(d.range)+' m'+(shootBtn.disabled?(d.range>d.maxShot?' (> '+d.maxShot+' m)':' (góc hẹp)'):'')
+ }
+ limit=game.frames.length-1
+ seek.max=27000
+ jump.hidden=false
+ jump.textContent=limit<27000?'Đến pha chọn →':'Đến cuối trận →'
+ moments.style.maxWidth='100%'
+ moments.replaceChildren(new Option('Xem pha nổi bật',''))
+ for(let d of game.decisions)if(d.pick&&d.pick!=="auto")moments.add(new Option(stamp(d.k)+' ★ '+actionName(d.pick),d.k))
+ for(let e of game.events)moments.add(new Option(stamp(e.k)+' '+e.caption,e.kind==='half'?e.k:Math.max(0,e.k-40)))
+ draw()
+}
+function draw(){
+ const interactive=live&&n===limit&&limit<27000
+ if(!interactive)clearPoint()
+ field.style.cursor=interactive?'crosshair':'default'
+ if(point)placeMenu()
+ const j=Math.floor(n),f=game.frames[j],g=game.frames[j+1]||f
+ const xy=i=>f.xy[i]+(g.reset?0:n-j)*(g.xy[i]-f.xy[i])
+ c.resetTransform();c.drawImage(bg,0,0);scale()
+ c.font='bold 1.55px sans-serif';c.textAlign='center';c.textBaseline='middle'
+ const recent=live && game.decisions.findLast(d=>d.pick&&d.pick!=="auto"&&d.k<=j)
+ const follow=recent && j<recent.k+40
+ if(live){
+   const pending=j===limit&&limit<27000, d=game.decisions.at(-1)
+   toggle.disabled=jump.disabled=pending
+   choices.hidden=!recent&&!pending
+   actions.hidden=!pending||d.kind!=='ball'
+   runBtn.hidden=dropBtn.hidden=!pending||d.kind==='ball'
+   const selected=!actions.hidden && d.targets.find(t=>'pass'+t.i===receiver.value)
+   const lead=selected?.lead,wall=selected?.wall
+   wallBtn.disabled=!wall
+   through.disabled=!lead
+   if(!point&&!actions.hidden&&receiver.value){
+     const target=2*Number(receiver.value.slice(4))
+     c.strokeStyle='#daff83';c.lineWidth=.32;c.setLineDash([1,.55]);c.beginPath()
+     c.moveTo(xy(18),xy(19));c.lineTo(xy(target),xy(target+1));c.stroke();c.setLineDash([])
+     circle(xy(target),xy(target+1),2.2)
+     if(wall){
+       c.strokeStyle='#ffb9ed';c.lineWidth=.42;c.beginPath()
+       c.moveTo(xy(target),xy(target+1));c.lineTo(wall.x,wall.y);c.stroke()
+       c.setLineDash([.7,.5]);c.beginPath();c.moveTo(xy(18),xy(19));c.lineTo(wall.x,wall.y);c.stroke();c.setLineDash([])
+       c.strokeRect(wall.x-1,wall.y-1,2,2)
+     }
+     if(lead){
+       c.strokeStyle='#80efff';c.lineWidth=.42;c.beginPath()
+       c.moveTo(xy(44),xy(45));c.lineTo(lead.x,lead.y);c.stroke()
+       c.setLineDash([.6,.55]);c.beginPath();c.moveTo(xy(target),xy(target+1));c.lineTo(lead.x,lead.y);c.stroke();c.setLineDash([])
+       circle(lead.x,lead.y,1.15,'#143857')
+     }
+   }
+   runBtn.setAttribute('aria-pressed',false);dropBtn.setAttribute('aria-pressed',false)
+   again.hidden=!recent
+   if(recent)again.textContent='↺ Chọn lại '+stamp(recent.k)+' (bỏ diễn biến sau)'
+   hint.hidden=false
+   hint.textContent=!actions.hidden?('Chạm sân để chọn đích · Vàng vào chân'+(lead?' · Xanh ↗ chọc khe ○':'')+(wall?' · Hồng 1–2 trả về □':'')):pending?players[d.passer]+' có bóng. Trung vệ '+players[d.marker]+' ở gần bạn. Chạm sân để chọn điểm chạy.':
+     follow?'★ '+actionName(recent.pick)+' · '+Math.min(1,parseFloat(rate.value))+'× tối đa 8 giây':
+     limit<27000&&!automated()&&j>=limit-15?'Sắp đến lượt bạn · Quan sát đường bóng và hàng thủ':
+     j===27000?'Hết trận · '+game.decisions.filter(d=>d.pick!=="auto").length+' lần chọn':
+     '★ Bạn là #10 · Trận tự dừng khi đến lượt chọn.'
+ }
+ if(!live||follow){
+   c.strokeStyle='#ffe16c';c.lineWidth=.35;c.beginPath()
+   for(let h=follow?recent.k:0;h<=j;h++)c.lineTo(game.frames[h].xy[18],game.frames[h].xy[19])
+   c.stroke()
+   if(!live)hint.textContent=!branch?'Minh có bóng. Phúc đang kèm bạn. Bạn chạy đi đâu?':
+     j<limit?'Vệt vàng theo đường chạy của bạn. Quan sát Phúc (#4 đỏ).':
+     branch==='run'?'Bạn bật tường với Minh rồi sút. Thủ môn cản phá.':'Phúc theo bạn lên cao. Bạn nhả cho Khoa, bóng ra cánh tới Sơn.'
+ }
+ const dest=point||(follow&&recent.pick.type?recent.pick:null)
+ if(dest){
+   if(point){
+     hint.textContent=point.type==='passTo'?'Nét đứt · '+players[point.i]+' chạy đón bóng':point.type==='runTo'?'Chạy theo hướng đã chọn tối đa 4,4 giây':'Chỉ rê · Điểm quá xa hoặc không có người nhận hợp lệ gần đó'
+     c.strokeStyle='#ffe16c';c.lineWidth=.4;c.beginPath()
+     c.moveTo(xy(18),xy(19));c.lineTo(dest.x,dest.y);c.stroke()
+     if(dest.type==='passTo'){
+       c.setLineDash([.65,.5]);c.beginPath();c.moveTo(xy(dest.i*2),xy(dest.i*2+1));c.lineTo(dest.x,dest.y);c.stroke();c.setLineDash([])
+     }
+   }
+   c.strokeStyle='#ffe16c';c.lineWidth=.36;circle(dest.x,dest.y,1.25,'#152537')
+ }
+ const order=Array.from({length:22},(_,i)=>i).filter(i=>i!==9).concat(9)
+ for(let i of order){
+   let x=xy(i*2),y=xy(i*2+1)
+   c.strokeStyle='#132834';c.lineWidth=.19
+   circle(x,y,1.44,i===0?'#ffdb60':i===11?'#c7a2ff':i<11?'#70bcff':'#ff806b')
+   c.fillStyle='#101820';c.fillText(i%11+1,x,y+.1)
+   if(i===9){c.strokeStyle='#ffe16c';c.lineWidth=.38;circle(x,y,2.22)}
+   if(i===f.owner){c.strokeStyle='#daff83';circle(x,y,1.87)}
+ }
+ let x=xy(44),y=xy(45)
+ if(f.owner!=null&&!f.dead)x+=((f.owner<11)===(j<13500)?1:-1)*1.35
+ c.strokeStyle='#101820';circle(x,y,.72,'white')
+ // Place the user's label first and keep labels clear of shirts and ball.
+ const boxes=order.map(i=>[xy(2*i),xy(2*i+1),1.55,1.55])
+ hitboxes=order.map((i,j)=>[i,...boxes[j]])
+ boxes.push([x,y,.8,.8])
+ const font=Math.max(1.55,1050/field.clientWidth)
+ c.font='bold '+font+'px sans-serif'
+ for(let i of order.reverse()){
+   const px=xy(2*i),py=xy(2*i+1),name=(i===9?'★ ':'')+players[i]
+   const w=c.measureText(name).width/2+.48,h=font*.72
+   let best=Infinity,bx,by
+   for(let step=0;step<4;step++)for(let sign of [-1,1])for(let offset of [0,-1,1]){
+     const lx=Math.max(w-3,Math.min(108-w,px+offset*(w+1.6)))
+     const ly=py+sign*(2.35+h+step*h*2.1)
+     if(ly-h< -1.8||ly+h>69.8)continue
+     let cost=step*2+Math.abs(offset)
+     for(let [a,b,u,v] of boxes)if(Math.abs(a-lx)<w+u&&Math.abs(b-ly)<h+v)cost+=100
+     if(cost<best){best=cost;bx=lx;by=ly}
+   }
+   hitboxes.unshift([i,bx,by,w,h]);boxes.push([bx,by,w,h])
+   c.lineWidth=.12;c.strokeStyle='#ffffff90';c.beginPath();c.moveTo(px,py+Math.sign(by-py)*1.55);c.lineTo(bx,by);c.stroke()
+   c.fillStyle=i===9?'#ffe16c':i<11?(!actions.hidden&&!game.decisions.at(-1).options.includes('pass'+i)?'#555e65':'#143857'):'#632f34'
+   c.beginPath();c.roundRect(bx-w,by-h,2*w,2*h,.45);c.fill()
+   c.fillStyle=i===9?'#101820':'white';c.fillText(name,bx,by)
+ }
+ seek.value=j;clock.textContent=stamp(j);result.textContent=f.score.join(' – ')
+ blue.textContent=j<13500?'Lam →':'Lam ←';red.textContent=j<13500?'← San hô':'→ San hô'
+ if(f.dead&&j<27000){
+   hint.textContent='Bóng chết · '+f.caption+' · '+Math.ceil(f.dead/5)+' s'
+   c.strokeStyle='#ffe16c';c.lineWidth=.35;circle(x,y,2.7)
+ }
+ cue.textContent=j===27000?'Hết trận':f.dead?'Thực hiện · '+players[f.owner]:f.caption.replace(/#(\d+)/g,(_,r)=>players[Number(r)-1+(f.caption.startsWith('Lam')?0:11)])
+ stats.textContent=limit===35?'Pha thử · 7 giây':'Sút '+f.shots.join('–')+'　·　Kiểm soát '+(j?f.pct:50)+'% – '+(j?100-f.pct:50)+'%'
+ toggle.textContent=live&&j===limit&&limit<27000?'Chờ chọn':running?'Tạm dừng':j===limit?'Xem lại':'Phát'
+}
+toggle.onclick=()=>{if(n===limit)n=0;running=!running;draw()}
+seek.oninput=()=>{n=Math.min(limit,+seek.value);if(n===limit)running=false;draw()}
+back.onclick=()=>{n=Math.max(0,n-50);draw()}
+moments.onchange=()=>{n=+moments.value;moments.selectedIndex=0;rate.selectedIndex=1;running=true;draw()}
+jump.onclick=()=>{
+ while(automated()){game.resume('auto');limit=game.frames.length-1}
+ refresh();n=limit;running=false;draw()}
+fresh.onclick=start
+function automated(){
+ return live && autoBall.checked && limit<27000 && game.decisions.at(-1).kind==='ball'
+}
+function tick(t){
+ if(automated() && n===limit)choose('auto')
+ if(running&&last){
+   let speed=parseFloat(rate.value)
+   if(live && game.decisions.some(d=>d.pick && d.pick!=="auto" && n>=d.k && n<d.k+40))speed=Math.min(1,speed)
+   const approach=live&&limit<27000&&!automated()
+   if(approach&&n>=limit-15)speed=Math.min(1,speed)
+   if(game.frames[Math.floor(n)].dead)speed=Math.min(4,speed)
+   let nextFrame=Math.min(approach&&n<limit-15?limit-15:limit,n+Math.min(t-last,100)*.005*speed)
+   for(let j=Math.floor(n)+1;j<=nextFrame;j++){
+     if(game.frames[j].dead&&!game.frames[j-1].dead){nextFrame=j;break}
+   }
+   n=nextFrame;if(n===limit)running=false;draw()}
+ last=t;requestAnimationFrame(tick)
+}
+window.onresize=()=>draw();rate.value="30×";start();requestAnimationFrame(tick)
+</script></html>

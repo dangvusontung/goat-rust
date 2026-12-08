@@ -322,6 +322,7 @@ fn seed_save_at_age_weeks(dir: &std::path::Path, age_weeks: u32) {
     use goat_rng::GoatRng;
 
     let choices = CreationChoices {
+        primary_role: None,
         name: "Veteran".into(),
         primary_position: PrimaryPosition::ST,
         nationality: "Brazilian".to_string(),
@@ -390,6 +391,7 @@ fn seed_save_at_season_end(dir: &std::path::Path) {
     use goat_world::ROUNDS_PER_SEASON;
 
     let choices = CreationChoices {
+        primary_role: None,
         name: "Prospect".into(),
         primary_position: PrimaryPosition::ST,
         nationality: "Brazilian".to_string(),

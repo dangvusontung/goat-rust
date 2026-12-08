@@ -874,6 +874,7 @@ impl Population {
             return Vec::new();
         }
         let choices = CreationChoices {
+            primary_role: None,
             name: String::new(),
             primary_position: position_from_u8(self.position[idx]),
             nationality: String::new(),
@@ -1072,6 +1073,7 @@ impl Population {
         use goat_core::development::{project_attribute, DevelopmentPlan};
         use goat_core::tuning::INTENSITY_CEILING_MED;
         let choices = CreationChoices {
+            primary_role: None,
             name: String::new(),
             primary_position: position_from_u8(self.position[idx]),
             nationality: String::new(),
@@ -1269,6 +1271,7 @@ impl Population {
         let choices = CreationChoices {
             name: name.into(),
             primary_position: position_from_u8(self.position[idx]),
+            primary_role: None,
             nationality: world.nation_name(self.nation[idx] as usize).to_string(),
             club: club.name.clone(),
         };

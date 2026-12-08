@@ -44,6 +44,7 @@ fn run_career(seed: u64, lifestyle: u8, weeks: u32) -> (i32, u32) {
     let choices = CreationChoices {
         name: "Spec".into(),
         primary_position: PrimaryPosition::ST,
+        primary_role: None,
         nationality: "Brazilian".to_string(),
         club: "Riverside Town".to_string(),
     };
@@ -131,6 +132,7 @@ fn lifestyle_never_breaks_talent_ceiling() {
     let choices = CreationChoices {
         name: "Ceil".into(),
         primary_position: PrimaryPosition::ST,
+        primary_role: None,
         nationality: "Brazilian".to_string(),
         club: "Riverside Town".to_string(),
     };
@@ -219,10 +221,11 @@ fn golden_lifestyle_seed3() {
     // combines the lottery restore with the local training-intensity ceiling work,
     // shifting injury counts (Pro/Balanced 66/113 → 101/101, Flashy 158 → 157).
     // Pro-dominates-Flashy ordering (higher peak, fewer injuries) still holds.
+    // The mobile position-weighted OVR removes peak lift. The three injury counts stay fixed.
     let golden = [
-        (PROFESSIONAL, 64, 101),
-        (1u8, 64, 101), // Balanced — must match pre-lifestyle behavior
-        (FLASHY, 62, 157),
+        (PROFESSIONAL, 55, 101),
+        (1u8, 55, 101), // Balanced — must match pre-lifestyle behavior
+        (FLASHY, 54, 157),
     ];
     for (lifestyle, exp_peak, exp_inj) in golden {
         let (peak, inj) = run_career(3, lifestyle, 900);

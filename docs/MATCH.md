@@ -34,6 +34,12 @@ Restating §6.1 precisely, because the distinction is load-bearing:
 
 ---
 
+### Multi-position match assignments
+
+**Target behavior · pending implementation.** Both interactive and automated matches use the coach's assigned position, side and tactical role for that fixture. The assignment shapes the player's starting area, situation weights and contribution to team attack and defence. Credit experience to the role actually played. A temporary assignment preserves the primary position. See [Design Bible §5.2](DESIGN_BIBLE.md#playing-multiple-positions).
+
+**Acceptance check.** Field the same player at ST → LM → LB → ST in consecutive fixtures. Check both match modes, including a non-default role. Verify the left side at LM and LB, the role receiving experience after each appearance, and preservation of the primary position and accumulated familiarity across save/load.
+
 ### A.3 Beats are classified by situation, not by position
 
 There is no "striker beat" or "defender beat." Beats are organized by **phase of play + tags + context** (§6.1). A striker meets many shooting beats not because those beats are labelled for strikers, but because a striker spends more time in final-third situations.
@@ -258,3 +264,75 @@ JSON pools are flat but *structured*: `situations` (commentary + metadata),
 `actions` (choice pool filtered by zones / role family / side, carrying foul
 risk), `outcomes` (polarity + side + transitions). Authoring-time only, per the
 locked principles.
+
+## Vision and passing — live engine check, 2026-12-06
+
+**Design gap confirmed for the square pass.** The line-breaking pass described above has no dedicated on-ball action in the current live engine. The closest available test is Square in the opposing box. The engine rolls for a teammate arriving and immediately reveals both the cue and the option. Vision then resolves Square. ShortPassing resolves Pass (recycle possession).
+
+Reproduce with `cargo test -p goat-match --lib vision_passing_probe -- --nocapture` using [the probe](../crates/goat-match/src/live.rs) in the working tree based on 5fec7b0. Seeds 0–999, Trequartista, teams of strength 50, other attributes 55. After identical match initialization per seed, force possession in zone 4 and vary one attribute before generating the offer. Replay each available pass independently from identical state and RNG. Count the immediate success flag.
+
+| Vision | ShortPassing | Square offered | Square successful when offered | Recycle successful |
+|---:|---:|---:|---:|---:|
+| 30 | 30 | 488/1000 | 129/488 | 469/1000 |
+| 90 | 30 | 488/1000 | 284/488 | 469/1000 |
+| 30 | 90 | 488/1000 | 129/488 | 762/1000 |
+
+Cue and action list matched on every paired seed. The recycle control confirms that changing ShortPassing affected execution where the engine uses it. Square success includes the teammate scoring. This probe cannot measure pass accuracy or recognition timing separately. It covers one forced situation in Rust, without APK or season-level validation.
+
+**Proposed acceptance test for a through ball.** Fix the runner, defenders and time window. Higher Vision should reveal a difficult open lane earlier, while a closed lane stays unavailable. At the same release time and Vision, higher passing skill should improve delivery across paired seeds without changing when the option appears. Record recognition, delivery and finishing separately. Update the characterization test when these rules land.
+
+## Tactical responsibility and partnerships
+
+[Approved directions](DESIGN_BIBLE.md#player-initiative-from-season-one) · pending implementation. Proposed checks for interactive and automated matches, holding position, role and attributes fixed.
+
+1. Compare the same counterattack with and without permission to initiate it. Check who runs early, who covers and which passing options change. Repeat after the player hands the duty back.
+2. Compare the same pair before and after joint practice. Check whether timing creates a playable opportunity. Substitute one partner and verify that the replacement does not inherit the pair's practiced coordination.
+
+### Sân 2D thử nghiệm
+Module goat_match::pitch2d chạy trận 90 phút và pha luyện qua WebAssembly. API và cách build tại [bản thử 2D](../spikes/005-match-2d/README.md). Module độc lập với luồng sự nghiệp và không thay đổi save.
+
+Sân 2D có năm loại bóng chết, tự thực hiện sau 8 giây trận. Xem chi tiết trong README bản thử.
+
+### Bài sân tập 3 đánh 2 ở biên
+
+Trong pitch_request, gửi seed và training=true cùng wideMode là defend, attackPress hoặc attackCover. Đổi phía giữ seed và scenario để giữ nguyên đội hình và thế bóng. Lam có ba cầu thủ tấn công, San hô có hai hậu vệ và thủ môn. Hậu vệ gần bóng áp sát hoặc che góc vào giữa. Đồng đội bọc lót cân nhắc vị trí và hướng chạy của người có khả năng nhận bóng. Lựa chọn phía tấn công đặt cách di chuyển mở đầu của hậu vệ trong tối đa 4,4 giây. Căng ngang sệt dùng cơ chế bay, đón và cắt bóng của pitch2d. Lượt kết thúc khi phòng ngự giành bóng, bóng chết hoặc sau 45 giây. Batch trả finished=true ở cuối lượt.
+
+See the [11v11 match simulation technical design](PITCH-11V11-DESIGN.md) for team AI, refereeing, replay and underdog win-rate calibration.
+
+### Pitch compatibility fixtures
+
+Seed requests can explicitly select the legacy simulator with `"engineVersion":1`.
+Omitting the field selects the same simulator. Unsupported versions return an
+error before replacing the active session. Legacy full-time shot and score
+fixtures are in `crates/goat-match/tests/pitch_legacy.rs`. The separate
+`tests/fixtures/report_oracles.json` in that crate records hand-counted
+expectations for the proposed match report.
+
+Explicit version 2 enables experimental 50-frame batches. A client may request
+continuation when a batch has neither a decision nor a terminal marker.
+
+### Version-two pitch and reports
+
+In Flutter, open the pitch screen and choose **Match options → 11v11 preview**. The bridge accepts an explicit `engineVersion: 2` on the seed request. Continue with the returned session ID and `endTick` while the batch has no decision and is live. A batch contains at most 50 frames. A frame's period clock is independent of the client cursor. A stale tick on the current ID can be recovered with `sync: true`. A new seed replaces the active session.
+
+**Match history** opens saved full-time statistics and the committed All Actions and Highlights timelines. Completed matches use one atomically replaced GP02 file per ID. The replay rebuilds from the stored starting lineup and commands. Undo retracts a saved branch. The central-turnover exercise is available in Training as **Số 6 · Mất bóng ở trung lộ**. Switch team perspective before choosing whether to hold or run. The separate career Match tab uses its original simulation.
+
+Run the study and inspect its release gates in [the evaluation notes](analysis/pitch-11v11/NOTES.md).
+
+A mobile seed may request `shortClock: true` on either match engine. Each regulation half then contains 450 physical ticks at the standard 5 Hz. Display clock units advance 30 times faster. Checkpoints preserve the clock policy, and saved reports use the same scale for event labels. Training and the full-length calibration fixtures use their own clocks. The full-length outcome distribution does not establish the short format’s scoring distribution.
+
+At normal mobile playback speed, automatic restarts wait four simulation ticks (0.8 seconds). A goal celebration waits eight ticks (1.6 seconds) before kickoff. Both intervals freeze the match clock. An explicitly requested substitution can keep playback paused until the user resumes.
+
+In mobile full-pitch defensive decisions, choosing the offside trap sends the available back four toward a shared higher line for up to 12 ticks. Possession changes and restarts cancel the order. A pass is judged using the line at release and the receiver's later involvement. An onside run can beat the trap.
+
+Mobile receiver commands predict a pass into stride using runner velocity, travel time, passing skill and ball control. The through-ball planner ranks open lanes using the runner’s direction, passing distance and control under pressure. Coordinate commands retain the specified meeting point as their intended target. Execution error and defensive contact are resolved afterward.
+
+In both mobile engines an unattended pass keeps its momentum past the meeting point. The loose ball slows through friction until a player reaches it, it comes to rest, or it crosses a boundary.
+
+Mobile ground passes lose 1.0 m/s of speed each second from release. A weak pass can stop short of the intended destination. A lead pass uses the receiver’s velocity projected toward the target, acceleration rating and fatigue-adjusted running speed to estimate arrival. The feet-pass forecast briefly extrapolates the last movement tick’s acceleration or braking, bounded by runner speed. Lofted flight uses its separate aerial model.
+
+## Career confrontations in unified matches
+
+Flutter, web and the terminal career use the unified scoring and discipline model. The dated calendar uses the same decision engine with a dated roster. A booking or a failed serious challenge can open a confrontation at the same match minute if the protagonist is on the field. The player can call the teammate back, step between the players, shove the opponent or wait. A successful intervention makes a later call to that teammate easier during the match.
+
+Skipping uses the same choices and consequences. Composure, aggression, frustration, trust and the protagonist’s booking influence the automatic choice. The referee can sanction the protagonist for a shove or the teammate for retaliation. A sent-off player leaves the active squad and subsequent opportunities use the reduced headcount. The mobile 2D pitch remains a separate simulation.

@@ -16,20 +16,6 @@ pub const W_BAS: Fixed = Fixed::raw(250);
 /// Zero weight — attribute is irrelevant for this role.
 pub const W_ZERO: Fixed = Fixed::raw(0);
 
-// ── Position rating blend (appendix C.3) ─────────────────────────────────────
-
-/// Weighted-average share of the position rating blend.
-/// 30/70 split (C.10): raises the achievable GOAT ceiling without eliminating the
-/// all-round quality requirement. At 30/70 a fully trained elite player (Key≈99,
-/// Imp≈91, Sec≈90) rates 97; the absolute GOAT (all attrs at 99) reaches 99.
-/// Vacuum specialists (Fin=97, everything else at 40) rate 82 — above average but
-/// clearly not elite vs top-of-table 97-99s. Previously 40/60 (C.7) which capped the
-/// achievable GOAT at ~96 even with perfect seeds, because weighted_avg of 93 only
-/// contributed 37.2 pts, leaving no room above 96 regardless of training.
-pub const POS_RATING_AVG_PCT: Fixed = Fixed::raw(300);
-/// Peak-lift share: pulls toward the player's best Key attribute.
-pub const POS_RATING_PEAK_PCT: Fixed = Fixed::raw(700);
-
 // ── Attribute-generation noise (appendix C.5) ────────────────────────────────
 
 /// Multiplicative prime used to derive per-attribute noise seeds: hash(seed, attr).

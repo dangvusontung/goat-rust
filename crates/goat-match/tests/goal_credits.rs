@@ -37,6 +37,7 @@ fn neutral_profile() -> TacticalProfile {
 /// holds one own-sheet slot (id `None`, like the live game).
 fn setup_with_ids() -> MatchSetup {
     let c = CreationChoices {
+        primary_role: None,
         name: "Test".into(),
         primary_position: PrimaryPosition::ST,
         nationality: "Brazilian".to_string(),

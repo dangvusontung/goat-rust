@@ -761,6 +761,17 @@ pub enum Intent {
         is_world_cup: bool,
     },
 
+    /// Apply the season's aggregate pundit-commentary Reputation impact (Design
+    /// round 6, item 4) — credibility-tier-weighted, computed by the caller
+    /// from each pundit's rank-derived sentiment (goat-meta::pundits), summed
+    /// to one delta, applied here as a single clamped ADDITION on top of
+    /// whatever ApplySeasonEndLegacy already set this season. Deliberately a
+    /// second, additive intent: the season-end pipeline computes the pundit
+    /// delta from rankings that only exist after ApplySeasonEndLegacy folds the
+    /// season's evidence, so folding this into that intent would invert the
+    /// required ordering.
+    ApplyPunditReputationImpact { sporting_rep_delta: i32 },
+
     // ── Phase 10 intents ──────────────────────────────────────────────────────
     // Lifestyle is no longer a settable intent (bible §8.5/§8.6) — it is derived
     // weekly from `pc_lifestyle_score`, nudged by routine intensity, dev-investment
@@ -796,10 +807,10 @@ pub enum Intent {
     },
     /// Respond to a media flashpoint (after a red card / scandal). `contrite` rebuilds
     /// Character at a Sporting cost; defiant does the reverse — a real trade-off.
-    RespondToMedia {
-        contrite: bool,
-    },
-    /// Retire the player. Triggers the final-verdict flow in the TUI.
+    RespondToMedia { contrite: bool },
+    /// Retire the player. Banks the running season's `pc_season_*` stats into the
+    /// `pc_career_*` totals first (a mid-season retirement must not lose them), then
+    /// sets `pc_retired`. Triggers the final-verdict flow in the TUI.
     Retire,
 
     // ── Phase 6 intents ───────────────────────────────────────────────────────
@@ -1547,8 +1558,51 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state
         }
 
+        Intent::ApplyPunditReputationImpact { sporting_rep_delta } => {
+            // Additive by design (Design round 6 §4.4): this runs AFTER
+            // ApplySeasonEndLegacy's overwrite, stacking the pundit-driven
+            // delta on top of the performance-driven value.
+            state.pc_sporting_rep = (state.pc_sporting_rep + sporting_rep_delta).clamp(0, 100);
+            state
+        }
+
         // ── Phase 10 handlers ────────────────────────────────────────────────────
         Intent::Retire => {
+            // Bank the running season before retiring (TASK-CORE-retire-banking,
+            // option (a)): a mid-season retirement must not lose the in-progress
+            // season's stats. Mirrors the ApplySeasonEndLegacy fold arithmetic,
+            // minus the awards/title logic (no won_title / player_of_year can be
+            // decided mid-season) and minus the season-end-only updates that need
+            // caller-supplied params (rep overwrites, best-season avg, peak OVR,
+            // seasons_played — a partial season is not a completed season).
+            state.pc_career_goals += state.pc_season_goals;
+            state.pc_career_assists += state.pc_season_assists;
+            state.pc_career_matches += state.pc_season_matches;
+            state.pc_career_output_sum += state.pc_season_output as i64;
+            state.pc_career_standout_matches += state.pc_season_standout_matches;
+            state.pc_career_transfer_requests += state.pc_season_transfer_requests;
+            state.pc_career_caps += state.pc_season_caps;
+            state.pc_career_international_goals += state.pc_season_international_goals;
+            state.pc_career_world_cups_won += state.pc_season_world_cups_won;
+            state.pc_career_continental_championships_won +=
+                state.pc_season_continental_championships_won;
+            state.pc_decisive_moments += state.pc_season_decisive_moments;
+            state.pc_career_clutch_index += state.pc_season_clutch_index;
+            // Zero the banked season counters so a repeated Retire can't double-bank,
+            // and so the "live career total = career_* + season_*" DTO rule keeps
+            // working after retirement (season_* contributes 0).
+            state.pc_season_goals = 0;
+            state.pc_season_assists = 0;
+            state.pc_season_matches = 0;
+            state.pc_season_output = 0;
+            state.pc_season_standout_matches = 0;
+            state.pc_season_transfer_requests = 0;
+            state.pc_season_caps = 0;
+            state.pc_season_international_goals = 0;
+            state.pc_season_world_cups_won = 0;
+            state.pc_season_continental_championships_won = 0;
+            state.pc_season_decisive_moments = 0;
+            state.pc_season_clutch_index = 0;
             state.pc_retired = true;
             state
         }
@@ -2926,5 +2980,147 @@ mod tests {
             s.pc_career_clutch_index, 2,
             "career index survives the reset"
         );
+    }
+
+    /// Design round 6 §4.4: the pundit-reputation intent must ADD (clamped),
+    /// never overwrite — two consecutive applications must compound.
+    #[test]
+    fn apply_pundit_reputation_impact_is_additive_not_overwriting() {
+        let mut s = WorldState::new();
+        push_uniform_player(&mut s, 50, 75);
+        s.pc_sporting_rep = 50;
+        let s = reduce(
+            s,
+            Intent::ApplyPunditReputationImpact {
+                sporting_rep_delta: 5,
+            },
+            &mut make_rng(),
+        );
+        assert_eq!(s.pc_sporting_rep, 55);
+        let s = reduce(
+            s,
+            Intent::ApplyPunditReputationImpact {
+                sporting_rep_delta: 5,
+            },
+            &mut make_rng(),
+        );
+        assert_eq!(
+            s.pc_sporting_rep, 60,
+            "the second application must compound, not clobber the first"
+        );
+        let s = reduce(
+            s,
+            Intent::ApplyPunditReputationImpact {
+                sporting_rep_delta: -12,
+            },
+            &mut make_rng(),
+        );
+        assert_eq!(s.pc_sporting_rep, 48);
+    }
+
+    /// Same clamp discipline as every other reputation updater: the result
+    /// stays in [0, 100] no matter the delta.
+    #[test]
+    fn apply_pundit_reputation_impact_clamps_to_0_100() {
+        let mut s = WorldState::new();
+        push_uniform_player(&mut s, 50, 75);
+        s.pc_sporting_rep = 97;
+        let s = reduce(
+            s,
+            Intent::ApplyPunditReputationImpact {
+                sporting_rep_delta: 20,
+            },
+            &mut make_rng(),
+        );
+        assert_eq!(s.pc_sporting_rep, 100);
+        let s = reduce(
+            s,
+            Intent::ApplyPunditReputationImpact {
+                sporting_rep_delta: -150,
+            },
+            &mut make_rng(),
+        );
+        assert_eq!(s.pc_sporting_rep, 0);
+    }
+
+    /// TASK-CORE-retire-banking: retiring mid-season must fold the running
+    /// season's `pc_season_*` accumulators into the career totals before
+    /// setting `pc_retired` — the ApplySeasonEndLegacy fold arithmetic minus
+    /// the awards/title logic. The banked season counters are zeroed so a
+    /// repeated Retire cannot double-bank.
+    #[test]
+    fn retire_banks_running_season_into_career_totals() {
+        let mut s = WorldState::new();
+        push_uniform_player(&mut s, 50, 75);
+        // One prior completed season already banked.
+        s.pc_career_goals = 20;
+        s.pc_career_assists = 7;
+        s.pc_career_matches = 30;
+        s.pc_career_output_sum = 1_800;
+        s.pc_career_standout_matches = 4;
+        s.pc_career_transfer_requests = 1;
+        s.pc_career_caps = 3;
+        s.pc_career_international_goals = 2;
+        s.pc_career_world_cups_won = 1;
+        s.pc_career_continental_championships_won = 0;
+        s.pc_decisive_moments = 5;
+        s.pc_career_clutch_index = 9;
+        // The running, unfinished season.
+        s.pc_season_goals = 6;
+        s.pc_season_assists = 2;
+        s.pc_season_matches = 11;
+        s.pc_season_output = 715;
+        s.pc_season_standout_matches = 3;
+        s.pc_season_transfer_requests = 1;
+        s.pc_season_caps = 2;
+        s.pc_season_international_goals = 1;
+        s.pc_season_world_cups_won = 0;
+        s.pc_season_continental_championships_won = 1;
+        s.pc_season_decisive_moments = 2;
+        s.pc_season_clutch_index = 4;
+
+        let s = reduce(s, Intent::Retire, &mut make_rng());
+
+        assert!(s.pc_retired, "retire intent sets pc_retired");
+        assert_eq!(s.pc_career_goals, 26, "season goals folded into career");
+        assert_eq!(s.pc_career_assists, 9);
+        assert_eq!(s.pc_career_matches, 41);
+        assert_eq!(s.pc_career_output_sum, 2_515);
+        assert_eq!(s.pc_career_standout_matches, 7);
+        assert_eq!(s.pc_career_transfer_requests, 2);
+        assert_eq!(s.pc_career_caps, 5);
+        assert_eq!(s.pc_career_international_goals, 3);
+        assert_eq!(s.pc_career_world_cups_won, 1);
+        assert_eq!(s.pc_career_continental_championships_won, 1);
+        assert_eq!(s.pc_decisive_moments, 7);
+        assert_eq!(s.pc_career_clutch_index, 13);
+        // Awards/title logic is NOT mirrored: retiring mid-season cannot award
+        // a title or a player-of-the-year, and a partial season does not count
+        // as a completed season.
+        assert_eq!(s.pc_league_titles, 0);
+        assert_eq!(s.pc_player_of_year_wins, 0);
+        assert_eq!(s.pc_seasons_played, 0);
+        // Banked season counters zeroed.
+        assert_eq!(s.pc_season_goals, 0);
+        assert_eq!(s.pc_season_assists, 0);
+        assert_eq!(s.pc_season_matches, 0);
+        assert_eq!(s.pc_season_output, 0);
+        assert_eq!(s.pc_season_standout_matches, 0);
+        assert_eq!(s.pc_season_transfer_requests, 0);
+        assert_eq!(s.pc_season_caps, 0);
+        assert_eq!(s.pc_season_international_goals, 0);
+        assert_eq!(s.pc_season_world_cups_won, 0);
+        assert_eq!(s.pc_season_continental_championships_won, 0);
+        assert_eq!(s.pc_season_decisive_moments, 0);
+        assert_eq!(s.pc_season_clutch_index, 0);
+
+        // Idempotent: a second Retire must not double-bank.
+        let s = reduce(s, Intent::Retire, &mut make_rng());
+        assert_eq!(
+            s.pc_career_goals, 26,
+            "repeated Retire must not double-bank"
+        );
+        assert_eq!(s.pc_career_matches, 41);
+        assert_eq!(s.pc_career_output_sum, 2_515);
     }
 }

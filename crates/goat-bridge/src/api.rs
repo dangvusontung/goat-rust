@@ -63,13 +63,6 @@ static BEAT_LIB: Mutex<Option<BeatLibrary>> = Mutex::new(None);
 /// rebuilt from the seed, same "seed is the universe" pattern the crate uses elsewhere.
 static WORLD_CACHE: Mutex<Option<(u64, Arc<WorldGenesis>)>> = Mutex::new(None);
 
-/// Fixed seed used only for the pre-game club/nation/league picker (`list_clubs`), which
-/// has no `WorldState` (and therefore no real `world_seed`) to key off yet — `new_game`'s
-/// own `seed` argument is what actually seeds the played world. Flutter should treat the
-/// picker's club identities as flavor for club/nation/league *shape* (names, tiers,
-/// strengths) rather than as guaranteed-stable ids across into the real game world.
-const PICKER_WORLD_SEED: u64 = 0;
-
 /// `MatchSetup.opp_name` is `&'static str`, but generated club names are owned
 /// `String`s. Leak one copy per match — bounded by matches played.
 fn static_str(s: String) -> &'static str {
@@ -89,17 +82,13 @@ fn get_world(world_seed: u64) -> Arc<WorldGenesis> {
     world
 }
 
-/// Bundled beats.json compiled into the binary as a fallback.
-const BUNDLED_BEATS_JSON: &str = include_str!("../../../beats.json");
-
 fn with_beat_lib<F, T>(f: F) -> T
 where
     F: FnOnce(&BeatLibrary) -> T,
 {
     let mut lock = BEAT_LIB.lock().expect("beat_lib lock poisoned");
     if lock.is_none() {
-        *lock =
-            Some(BeatLibrary::load(BUNDLED_BEATS_JSON).expect("bundled beats.json must be valid"));
+        *lock = Some(BeatLibrary::load(include_str!("../../../beats.json")).expect("embedded beats"));
     }
     f(lock.as_ref().unwrap())
 }
@@ -178,6 +167,14 @@ pub struct GoatGameState {
     pub wage_annual: i64,
     pub savings: i64,
     pub power_ladder: u8,
+    // Phase-10 economy + life (B.1)
+    pub business_value: i64,
+    pub bankrupt: bool,
+    pub dev_invest_level: u8,
+    pub marketability: i32,
+    pub sponsor_tier: u8,
+    /// The three relationship threads' current scores.
+    pub relationships: Vec<i32>,
 
     // Discipline
     pub yellow_cards_season: u32,
@@ -193,7 +190,7 @@ pub struct GoatGameState {
     // Reputation
     pub sporting_rep: i32,
     pub club_fan_rep: i32,
-    pub character_rep: i32, // inverse of discipline_rep
+    pub character_rep: i32, // the Phase-10 character scalar (pc_character_rep)
 
     // Lifestyle (0=Professional 1=Balanced 2=Flashy)
     pub lifestyle: u8,
@@ -225,6 +222,12 @@ pub struct GoatGameState {
     pub week_fixtures_played: u32,
     /// True if the player has used their training session this calendar week.
     pub week_training_done: bool,
+
+    // Calendar engine position + this week's window flashpoints (B.2)
+    /// Days since career start (drives the CalendarEngine week ticks).
+    pub epoch_day: u32,
+    /// Window-opening flashpoints accumulated by the most recent week tick.
+    pub last_flashpoints: Vec<FlashpointDto>,
 }
 
 pub struct AttrDto {
@@ -232,6 +235,16 @@ pub struct AttrDto {
     pub current: i32,
     pub potential: i32,
     pub family: String, // "pace","shooting","passing","dribbling","defending","physical"
+}
+
+/// A calendar-window opening surfaced during a week tick (B.2) — the UI shows
+/// these as the week's interruptions. `window` is the WindowKind discriminant:
+/// 0=TransferSummer 1=TransferWinter 2=InternationalBreak 3=OffSeason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlashpointDto {
+    pub day: u32,
+    pub window: u8,
+    pub label: String,
 }
 
 pub struct FamilyDto {
@@ -353,6 +366,8 @@ pub struct BeatChoiceDto {
 }
 
 pub struct ActiveBeatDto {
+    pub pitch_zone: Option<u8>,
+    pub situation: String,
     pub beat_id: u32,
     pub setup: String,
     pub choices: Vec<BeatChoiceDto>,
@@ -385,20 +400,54 @@ pub struct BeatOutcomeDto {
 
 // ── Builder helpers ───────────────────────────────────────────────────────────
 
-/// Family-representative match role for a specific position (0..7 PrimaryPosition
-/// discriminant). Deploying the player in their exact role (Winger vs Poacher …)
-/// is the TASK-CORE-creation-role-choice follow-up; until then the match engine
-/// uses one anchor role per broad family, matching pre-revision behaviour.
-fn match_role_for_position(pc_position: u8) -> RoleId {
-    use goat_core::roles::PositionFamily;
-    match PrimaryPosition::from_u8(pc_position)
-        .unwrap_or(PrimaryPosition::ST)
-        .family()
-    {
-        PositionFamily::Defender => RoleId::CentreBack,
-        PositionFamily::Midfielder => RoleId::CentralMid,
-        PositionFamily::Forward => RoleId::CompleteForward,
-    }
+/// Role metadata for the creation picker (TASK-CORE-creation-role-choice):
+/// RoleId discriminant + display name + broad family.
+pub struct CreationRoleDto {
+    pub role_id: u8,
+    pub name: String,
+    /// 0=Defender 1=Midfielder 2=Forward.
+    pub family: u8,
+}
+
+/// All 14 roles for the creation screen's role picker.
+pub fn list_roles_for_creation() -> Vec<CreationRoleDto> {
+    use goat_core::roles::{PositionFamily, ROLE_POSITION_FAMILY};
+    RoleId::ALL
+        .iter()
+        .map(|&r| CreationRoleDto {
+            role_id: r as u8,
+            name: r.name().to_string(),
+            family: match ROLE_POSITION_FAMILY[r as usize] {
+                PositionFamily::Defender => 0,
+                PositionFamily::Midfielder => 1,
+                PositionFamily::Forward => 2,
+            },
+        })
+        .collect()
+}
+
+/// Map the state's accumulated window flashpoints to DTOs (B.2). `WindowKind`
+/// is matched by discriminant (its declaration order in goat-calendar is the
+/// ladder: TransferSummer/TransferWinter/InternationalBreak/OffSeason) — the
+/// bridge doesn't depend on goat-calendar directly.
+fn flashpoint_dtos(s: &WorldState) -> Vec<FlashpointDto> {
+    const LABELS: [&str; 4] = [
+        "The summer transfer window is open.",
+        "The winter transfer window is open.",
+        "International break — call-ups announced.",
+        "The off-season has begun.",
+    ];
+    s.last_week_flashpoints
+        .iter()
+        .map(|f| {
+            let window = f.window as u8;
+            FlashpointDto {
+                day: f.day,
+                window,
+                label: LABELS[window as usize].to_string(),
+            }
+        })
+        .collect()
 }
 
 fn build_game_state(s: &WorldState) -> GoatGameState {
@@ -427,6 +476,12 @@ fn build_game_state(s: &WorldState) -> GoatGameState {
                 wage_annual: s.pc_wage_annual,
                 savings: s.pc_savings,
                 power_ladder: s.pc_power_ladder,
+                business_value: s.pc_business_value,
+                bankrupt: s.pc_bankrupt,
+                dev_invest_level: s.pc_dev_invest_level,
+                marketability: s.pc_marketability,
+                sponsor_tier: s.pc_sponsor_tier,
+                relationships: s.pc_relationships.to_vec(),
                 yellow_cards_season: s.pc_yellow_cards_season,
                 discipline_rep: s.pc_discipline_rep,
                 career_goals: s.pc_career_goals,
@@ -436,7 +491,7 @@ fn build_game_state(s: &WorldState) -> GoatGameState {
                 player_of_year_wins: s.pc_player_of_year_wins,
                 sporting_rep: s.pc_sporting_rep,
                 club_fan_rep: s.pc_club_fan_rep,
-                character_rep: 100 - s.pc_discipline_rep,
+                character_rep: s.pc_character_rep,
                 lifestyle: s.pc_lifestyle,
                 is_retired: s.pc_retired,
                 has_rival: s.pc_rival_idx.is_some(),
@@ -456,6 +511,8 @@ fn build_game_state(s: &WorldState) -> GoatGameState {
                 week_fixtures: Vec::new(),
                 week_fixtures_played: 0,
                 week_training_done: false,
+                epoch_day: s.pc_epoch_day,
+                last_flashpoints: flashpoint_dtos(s),
             };
         }
     };
@@ -568,6 +625,12 @@ fn build_game_state(s: &WorldState) -> GoatGameState {
         wage_annual: s.pc_wage_annual,
         savings: s.pc_savings,
         power_ladder: s.pc_power_ladder,
+        business_value: s.pc_business_value,
+        bankrupt: s.pc_bankrupt,
+        dev_invest_level: s.pc_dev_invest_level,
+        marketability: s.pc_marketability,
+        sponsor_tier: s.pc_sponsor_tier,
+        relationships: s.pc_relationships.to_vec(),
         yellow_cards_season: s.pc_yellow_cards_season,
         discipline_rep: s.pc_discipline_rep,
         career_goals: s.pc_career_goals,
@@ -577,7 +640,7 @@ fn build_game_state(s: &WorldState) -> GoatGameState {
         player_of_year_wins: s.pc_player_of_year_wins,
         sporting_rep: s.pc_sporting_rep,
         club_fan_rep: s.pc_club_fan_rep,
-        character_rep: 100 - s.pc_discipline_rep,
+        character_rep: s.pc_character_rep,
         lifestyle: s.pc_lifestyle,
         is_retired: s.pc_retired,
         has_rival: s.pc_rival_idx.is_some(),
@@ -597,6 +660,8 @@ fn build_game_state(s: &WorldState) -> GoatGameState {
         week_fixtures,
         week_fixtures_played,
         week_training_done: s.pc_week_training_done,
+        epoch_day: s.pc_epoch_day,
+        last_flashpoints: flashpoint_dtos(s),
     }
 }
 
@@ -606,6 +671,8 @@ fn beat_to_dto(
     opp_name: &str,
 ) -> ActiveBeatDto {
     ActiveBeatDto {
+        pitch_zone: Some(match ms.zone { goat_core::roles::PitchZone::Defense => 1, goat_core::roles::PitchZone::Midfield => 2, goat_core::roles::PitchZone::AttackWide => 3, goat_core::roles::PitchZone::AttackCentral => 4 }),
+        situation: beat.situation_id.clone(),
         beat_id: 0, // situation id is now a string; use 0 as placeholder
         setup: beat.setup.clone(),
         choices: beat
@@ -650,9 +717,9 @@ pub fn load_beat_library(json: String) -> bool {
     }
 }
 
-/// List all clubs across all divisions for the new-game picker.
-pub fn list_clubs() -> Vec<ClubDto> {
-    let world = get_world(PICKER_WORLD_SEED);
+/// List clubs for the same world seed that will be passed to `new_game`.
+pub fn list_clubs(seed: u64) -> Vec<ClubDto> {
+    let world = get_world(seed);
     let mut result = Vec::new();
     for (div_idx, league) in world.leagues.iter().enumerate() {
         for &club_id in &league.clubs {
@@ -685,23 +752,53 @@ pub fn new_game(
     club_id: u32,
     seed: u64,
     _lifestyle: u8,
+    primary_role: Option<u8>,
+) -> GoatGameState {
+    new_game_with_nationality(
+        player_name,
+        position,
+        club_id,
+        seed,
+        _lifestyle,
+        primary_role,
+        None,
+    )
+}
+
+pub fn list_nationalities() -> Vec<String> {
+    goat_world::nationalities()
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn new_game_with_nationality(
+    player_name: String,
+    position: u8,
+    club_id: u32,
+    seed: u64,
+    _lifestyle: u8,
+    primary_role: Option<u8>,
+    nationality: Option<String>,
 ) -> GoatGameState {
     let club_id = club_id as usize;
-    // The actual played world is generated from `seed` (the real game seed), not
-    // `PICKER_WORLD_SEED` — `club_id` is treated as a stable index into whichever world
-    // is generated (see `PICKER_WORLD_SEED`'s doc comment above).
     let world = get_world(seed);
     let club = &world.clubs[club_id];
 
     // Find which division this club belongs to.
     let div_idx = world.club_league(club_id);
-    let nationality = world.nation_name(club.nation).to_string();
+    let nationality = nationality
+        .filter(|name| goat_world::nationalities().any(|n| n == name))
+        .unwrap_or_else(|| world.nation_name(club.nation).to_string());
 
     let primary_position = PrimaryPosition::from_u8(position).unwrap_or(PrimaryPosition::ST);
 
     let choices = CreationChoices {
         name: player_name,
         primary_position,
+        // Role choice (TASK-CORE-creation-role-choice): Some(r) picks the role
+        // outright; None keeps the dice roll — byte-identical to before.
+        primary_role: primary_role
+            .and_then(|r| goat_core::roles::RoleId::ALL.get(r as usize).copied()),
         nationality: nationality.clone(),
         club: club.name.clone(),
     };
@@ -892,6 +989,319 @@ pub fn set_routine(attr_ids: Vec<u8>, intensity: u8) -> GoatGameState {
     snap
 }
 
+// ── Phase 10 economy + life actions (B.1) ────────────────────────────────────
+// One thin wrapper per existing intent — no logic here, just take/reduce/set.
+
+/// Set the development-investment level (0..=3).
+pub fn set_dev_investment(level: u8) -> GoatGameState {
+    let state = take_state();
+    let state = reduce(
+        state,
+        Intent::SetDevInvestment { level },
+        &mut GoatRng::new(0),
+    );
+    let snap = build_game_state(&state);
+    set_state(state);
+    snap
+}
+
+/// Invest `amount` (£k) into the player's business.
+pub fn invest_in_business(amount: i64) -> GoatGameState {
+    let state = take_state();
+    let state = reduce(
+        state,
+        Intent::InvestInBusiness { amount },
+        &mut GoatRng::new(0),
+    );
+    let snap = build_game_state(&state);
+    set_state(state);
+    snap
+}
+
+/// Settle the season's economy (wage/bonus plus business swing), called at
+/// season end. `season_bonus` is computed by the caller from the season's
+/// outcome.
+pub fn settle_season_economy(season_bonus: i64) -> GoatGameState {
+    let state = take_state();
+    let state = reduce(
+        state,
+        Intent::SettleSeasonEconomy { season_bonus },
+        &mut GoatRng::new(0),
+    );
+    let snap = build_game_state(&state);
+    set_state(state);
+    snap
+}
+
+/// Set marketability (0–100) — gates which sponsor tiers are reachable.
+pub fn set_marketability(value: i32) -> GoatGameState {
+    let state = take_state();
+    let state = reduce(
+        state,
+        Intent::SetMarketability { value },
+        &mut GoatRng::new(0),
+    );
+    let snap = build_game_state(&state);
+    set_state(state);
+    snap
+}
+
+/// Sign a sponsor at `tier` (eligibility gated by marketability in the reducer).
+pub fn sign_sponsor(tier: u8) -> GoatGameState {
+    let state = take_state();
+    let state = reduce(state, Intent::SignSponsor { tier }, &mut GoatRng::new(0));
+    let snap = build_game_state(&state);
+    set_state(state);
+    snap
+}
+
+/// Apply a life event to one relationship thread (0..=2) with the given delta.
+pub fn apply_life_event(thread: u8, delta: i32) -> GoatGameState {
+    let state = take_state();
+    let state = reduce(
+        state,
+        Intent::ApplyLifeEvent { thread, delta },
+        &mut GoatRng::new(0),
+    );
+    let snap = build_game_state(&state);
+    set_state(state);
+    snap
+}
+
+/// Respond to a media flashpoint; `contrite` picks the tone (Character impact
+/// lives in the reducer).
+pub fn respond_to_media(contrite: bool) -> GoatGameState {
+    let state = take_state();
+    let state = reduce(
+        state,
+        Intent::RespondToMedia { contrite },
+        &mut GoatRng::new(0),
+    );
+    let snap = build_game_state(&state);
+    set_state(state);
+    snap
+}
+
+// ── Phase 9 world read-models (B.3) ──────────────────────────────────────────
+// Read-only summaries per D3 — never the raw 20–30k population over FFI.
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PantheonEntryDto {
+    pub name: String,
+    pub nation_name: String,
+    pub debut_year: u32,
+    pub final_year: u32,
+    pub peak_ovr: u8,
+    pub ballon_dors: u32,
+}
+
+/// The backfilled historic canon, Ballon d'Or count first.
+pub fn get_pantheon_canon() -> Vec<PantheonEntryDto> {
+    let seed = GAME
+        .lock()
+        .expect("state lock poisoned")
+        .as_ref()
+        .map(|s| s.world_seed)
+        .unwrap_or(0);
+    let world = get_world(seed);
+    let hist = goat_world::history::backfill_history(seed, 30, &world);
+    let mut greats = hist.greats;
+    greats.sort_by_key(|g| std::cmp::Reverse(g.ballon_dors));
+    greats
+        .into_iter()
+        .map(|g| PantheonEntryDto {
+            name: g.name,
+            nation_name: world.nation_name(g.nationality as usize).to_string(),
+            debut_year: g.debut_year,
+            final_year: g.final_year,
+            peak_ovr: g.peak_ovr,
+            ballon_dors: g.ballon_dors,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RivalVerdictDto {
+    pub has_rival: bool,
+    pub weak_era: bool,
+    pub name: String,
+    pub peer_goals: u32,
+    pub peer_titles: u32,
+}
+
+/// The emergent-rival verdict for the PC's generation — replays the cohort's
+/// batch-tick up to the current season (same call shape the TUI's generation
+/// screen uses).
+pub fn get_rival_verdict() -> RivalVerdictDto {
+    let state = take_state();
+    let world = get_world(state.world_seed);
+    let league_clubs = world.static_league_clubs();
+    let mut pop = goat_world::population::genesis(state.world_seed, &world);
+    for s in 1..=state.season_number.max(1) {
+        goat_world::batch_tick::batch_tick_season(
+            &mut pop,
+            &world,
+            &league_clubs,
+            state.world_seed,
+            s,
+            s * 52,
+        );
+    }
+    let verdict = goat_world::rival::crystallise_rival(
+        &pop,
+        16 * 52,
+        state.pc_career_goals,
+        state.pc_league_titles,
+    );
+    set_state(state);
+    match verdict {
+        goat_world::rival::RivalVerdict::Rival {
+            name,
+            peer_goals,
+            peer_titles,
+            ..
+        } => RivalVerdictDto {
+            has_rival: true,
+            weak_era: false,
+            name,
+            peer_goals,
+            peer_titles,
+        },
+        goat_world::rival::RivalVerdict::WeakEra => RivalVerdictDto {
+            has_rival: false,
+            weak_era: true,
+            name: String::new(),
+            peer_goals: 0,
+            peer_titles: 0,
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeagueSummaryDto {
+    pub league_name: String,
+    pub nation_name: String,
+    pub tier: u8,
+    pub champion: String,
+    pub top_scorer: String,
+    pub top_scorer_goals: u32,
+}
+
+/// One summary line per league (champion + top scorer) for the current season
+/// — the batch-tick summary view, D3-shaped (no raw population).
+pub fn get_world_standings() -> Vec<LeagueSummaryDto> {
+    let state = take_state();
+    let world = get_world(state.world_seed);
+    let league_clubs = world.static_league_clubs();
+    let mut pop = goat_world::population::genesis(state.world_seed, &world);
+    let season = state.season_number.max(1);
+    let (results, _tables) = goat_world::batch_tick::batch_tick_season(
+        &mut pop,
+        &world,
+        &league_clubs,
+        state.world_seed,
+        season,
+        season * 52,
+    );
+    let out = results
+        .iter()
+        .map(|r| {
+            let league = &world.leagues[r.division];
+            LeagueSummaryDto {
+                league_name: league.name.clone(),
+                nation_name: world.nation_name(league.nation).to_string(),
+                tier: league.tier as u8,
+                champion: world.clubs[r.champion_club].name.clone(),
+                top_scorer: goat_world::history::name_from_seed(pop.seed[r.top_scorer_idx]),
+                top_scorer_goals: r.top_scorer_goals,
+            }
+        })
+        .collect();
+    set_state(state);
+    out
+}
+
+/// Debug fingerprint of the loaded world (B.3) — a compact identity line a UI
+/// can show in a debug corner to prove two saves share (or don't) a universe.
+pub fn get_world_fingerprint() -> String {
+    let state = take_state();
+    let seed = state.world_seed;
+    let world = get_world(seed);
+    let first_club = world
+        .clubs
+        .first()
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let last_club = world
+        .clubs
+        .last()
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let out = format!(
+        "seed {seed} · {} nations · {} leagues · {} clubs · first {} · last {}",
+        world.nations.len(),
+        world.leagues.len(),
+        world.clubs.len(),
+        first_club,
+        last_club
+    );
+    set_state(state);
+    out
+}
+
+// ── Retirement + final verdict (B.4) ─────────────────────────────────────────
+
+/// Whether the PC must retire now (the hard age rule, bible §8.6).
+pub fn should_retire() -> bool {
+    with_state(goat_core::state::should_retire)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchoolVerdictDto {
+    pub school: String,
+    pub score: i32,
+    /// 1-based placement against the backfilled canon (1 = GOAT).
+    pub rank: usize,
+}
+
+/// The final verdict: every school's placement of the PC against the canon —
+/// they disagree by design (bible §8.1). Built from the same LegacyEvidence +
+/// axes + all_rankings pipeline the TUI's legacy screen uses.
+pub fn get_final_verdict() -> Vec<SchoolVerdictDto> {
+    let state = take_state();
+    let ev = goat_meta::legacy::LegacyEvidence {
+        career_goals: state.pc_career_goals,
+        career_matches: state.pc_career_matches,
+        career_output_sum: state.pc_career_output_sum,
+        best_season_avg_output: state.pc_best_season_avg_output,
+        seasons_played: state.pc_seasons_played,
+        decisive_moments: state.pc_decisive_moments,
+        player_of_year_wins: state.pc_player_of_year_wins,
+        league_titles: state.pc_league_titles,
+        clubs_served: state.pc_clubs_served,
+        longest_club_tenure: state.pc_longest_club_tenure,
+        career_standout_matches: state.pc_career_standout_matches,
+        career_best_ovr: state.pc_career_best_ovr,
+        career_transfer_requests: state.pc_career_transfer_requests,
+        career_caps: state.pc_career_caps,
+        career_international_goals: state.pc_career_international_goals,
+        career_world_cups_won: state.pc_career_world_cups_won,
+        career_continental_championships_won: state.pc_career_continental_championships_won,
+    };
+    let axes = goat_meta::legacy::compute_axes(&ev);
+    let rankings = goat_meta::pantheon::all_rankings(&ev, &axes);
+    set_state(state);
+    rankings
+        .iter()
+        .enumerate()
+        .map(|(i, &(score, rank, _))| SchoolVerdictDto {
+            school: goat_meta::pantheon::SCHOOLS[i].name.to_string(),
+            score: score.to_int(),
+            rank,
+        })
+        .collect()
+}
+
 /// Auto-play or skip the current season round.
 pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
     let _ = interactive; // For now always auto-play (interactive beats need separate flow)
@@ -972,7 +1382,9 @@ pub fn play_round(interactive: bool) -> (GoatGameState, MatchResultDto) {
                 };
 
                 let setup = MatchSetup {
-                    player_role: match_role_for_position(state.pc_position),
+                    player_role: PrimaryPosition::from_u8(state.pc_position)
+                        .unwrap_or(PrimaryPosition::ST)
+                        .default_role(),
                     player_attrs: view.current,
                     player_familiarity: view.familiarity,
                     own_profile: TacticalProfile::derive(own_str, pc_club_id as u32, world_seed),
@@ -1815,7 +2227,9 @@ pub fn start_interactive_match() -> Option<ActiveBeatDto> {
         };
 
         let setup = MatchSetup {
-            player_role: match_role_for_position(s.pc_position),
+            player_role: PrimaryPosition::from_u8(s.pc_position)
+                .unwrap_or(PrimaryPosition::ST)
+                .default_role(),
             player_attrs: view.current,
             player_familiarity: view.familiarity,
             own_profile: TacticalProfile::derive(own_str, pc_club_id as u32, world_seed),
@@ -1873,6 +2287,14 @@ pub fn make_beat_choice(choice_idx: u8) -> Option<BeatOutcomeDto> {
     let prev_red_card = session.state.red_card;
     let prev_output = session.state.player_output;
 
+    if session
+        .state
+        .current_beat()
+        .is_some_and(|b| usize::from(choice_idx) >= b.choices.len())
+    {
+        *ACTIVE_MATCH.lock().unwrap() = Some(session);
+        return None;
+    }
     session.state = with_beat_lib(|lib| {
         advance_beat(session.state, choice_idx as usize, lib, &mut session.rng)
     });
@@ -2096,7 +2518,7 @@ mod credit_tests {
         // In seed 9's opener a teammate finishes the PC's pass. The engine
         // records the team's only goal as GoalFor, with the PC as its assist.
         for interactive in [false, true] {
-            new_game("Player".into(), 0, 0, 9, 0);
+            new_game("Player".into(), 0, 0, 9, 0, None);
             let (snapshot, result) = if interactive {
                 start_interactive_match().expect("opening fixture");
                 loop {
@@ -2121,4 +2543,495 @@ mod credit_tests {
             assert_eq!(with_state(|s| s.pc_season_assists), 1);
         }
     }
+}
+
+/// Transient P0 view. No access to the active career or save slot.
+pub struct TrialView {
+    pub title: String,
+    pub cue: String,
+    pub choices: Vec<String>,
+    pub history: Vec<String>,
+    pub done: bool,
+}
+
+/// Replay at most 60 ticks and their decisions. Keeping the short command list
+/// in the route avoids global session state and stale cross-route commands.
+#[flutter_rust_bridge::frb(sync)]
+pub fn trial_match(
+    seed: u32,
+    short: bool,
+    deep: bool,
+    bench: bool,
+    pressure: u8,
+    commands: Vec<i32>,
+) -> TrialView {
+    use goat_match::flow::{Input, Style, Trial};
+    let mut input = Input::demo(seed.into());
+    input.style = if short { Style::Short } else { Style::Direct };
+    input.high_line = !deep;
+    input.on_pitch = !bench;
+    input.pressure = pressure.min(100);
+    let mut t = Trial::new(input, 1).expect("validated demo");
+    let mut turns = 0;
+    for command in commands.into_iter().take(120) {
+        let token = t.token();
+        if let Some(d) = t.waiting() {
+            let a = if command == -2 {
+                Some(d.preferred)
+            } else {
+                d.actions.get(command as usize).copied()
+            };
+            if let Some(action) = a {
+                if t.choose(token, action) {
+                    turns += 1;
+                }
+            }
+        } else if command == -1 {
+            t.advance(token);
+        }
+    }
+    let [home, away] = t.score();
+    let time = if t.finished() {
+        "Hết 15 phút".into()
+    } else {
+        format!("Phút {} / 15", t.minute())
+    };
+    TrialView {
+        title: format!(
+            "{time}   ·   {home} – {away}\nSức {}   ·   {turns} lượt",
+            t.stamina()
+        ),
+        cue: t.waiting().map(|d| d.cue.to_owned()).unwrap_or_default(),
+        choices: t
+            .waiting()
+            .into_iter()
+            .flat_map(|d| d.actions.iter().map(|a| a.label().to_owned()))
+            .collect(),
+        history: t
+            .events()
+            .iter()
+            .rev()
+            .skip(usize::from(t.waiting().is_some()))
+            .map(|e| {
+                format!(
+                    "{}′   {}   ({}–{}, sức {})",
+                    e.minute, e.message, e.score[0], e.score[1], e.stamina
+                )
+            })
+            .collect(),
+        done: t.finished(),
+    }
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn trial_contract(branch: u8) -> TrialView {
+    use goat_core::promise::{trial, Package, Status};
+    let offer = trial::offer();
+    let mut v = TrialView {
+        title: "Hợp đồng mẫu".into(),
+        cue: trial::preview(&offer),
+        choices: vec!["1 · Ký gói linh hoạt".into(), "2 · Ký gói cam kết".into()],
+        history: vec![],
+        done: false,
+    };
+    if !(1..=4).contains(&branch) {
+        return v;
+    }
+    let mut c = offer
+        .sign(if branch == 1 {
+            Package::Flexible
+        } else {
+            Package::Promised
+        })
+        .unwrap();
+    v.history.push(trial::signed(&c));
+    v.done = true;
+    v.choices.clear();
+    v.cue = trial::FLEXIBLE.into();
+    if c.progress().is_some() {
+        for f in trial::fixtures() {
+            let credit = c.record(&f).unwrap();
+            let p = c.progress().unwrap();
+            v.history.push(trial::receipt(f.id.number, credit, p));
+            match p.status {
+                Status::Fulfilled => {
+                    v.cue = trial::FULFILLED.into();
+                    break;
+                }
+                Status::Breached if branch == 3 => {
+                    c.request_exit().unwrap();
+                    v.cue = trial::EXIT.into();
+                    break;
+                }
+                Status::Breached if branch == 4 && p.can_extend() => {
+                    c.extend().unwrap();
+                }
+                Status::Breached => {
+                    v.done = false;
+                    v.title = "CLB thất hứa".into();
+                    v.cue = v.history.pop().unwrap();
+                    v.choices.push("Xin ra đi miễn phạt".into());
+                    if p.can_extend() {
+                        v.choices.push("Cho HLV thêm 2 trận".into());
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    v.history.reverse();
+    v
+}
+
+// The selected outfield slot receives the career player.
+pub(crate) fn pitch_lineup(seed: u32, controlled: usize, state: Option<&WorldState>) -> Vec<goat_core::player::PlayerView> {
+    use goat_world::population;
+    let world_seed = state.map_or(u64::from(seed), |s| s.world_seed);
+    let world = get_world(world_seed);
+    let own = state.map_or(0, |s| s.pc_club_idx as usize);
+    let opponent = state
+        .and_then(|s| {
+            let division = s.pc_div_idx as usize;
+            let clubs = live_league_clubs(&world, s, division);
+            goat_world::fixture_for_round(
+                world_seed,
+                s.season_number.max(1),
+                division,
+                &clubs,
+                own,
+                (s.season_round as usize).min(ROUNDS_PER_SEASON - 1),
+            )
+            .map(|f| if f.home == own { f.away } else { f.home })
+        })
+        .unwrap_or(if own == 0 { 1 } else { 0 });
+    let weeks = state.map_or(0, |s| s.pc_epoch_day / 7);
+    let pop = population::genesis(world_seed, &world);
+    let mut roster = Vec::with_capacity(22);
+    for club in [own, opponent] {
+        let mut squad: Vec<_> = (0..pop.len())
+            .filter(|&i| pop.club[i] as usize == club && !pop.is_retired(i, weeks))
+            .collect();
+        for slot in 0..11 {
+            if club == own && slot == controlled {
+                if let Some(pc) =
+                    state.and_then(|s| s.pc_player_id.map(|id| s.players.snapshot(id)))
+                {
+                    roster.push(pc);
+                    continue;
+                }
+            }
+            let group = match slot {
+                0..=4 => 0,
+                5..=7 => 1,
+                _ => 2,
+            };
+            let candidate = squad
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &i)| (pop.position[i] == group, pop.current_ovr(i, weeks)))
+                .map(|(n, _)| n);
+            let player = candidate
+                .and_then(|n| {
+                    let i = squad.swap_remove(n);
+                    pop.promote(
+                        i,
+                        weeks,
+                        goat_world::history::name_from_seed(pop.seed[i]),
+                        &world,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    // Older saves can outlive the genesis squad. Fill the empty place
+                    // with a deterministic club-trained player for this exhibition.
+                    let key =
+                        world_seed ^ ((club as u64) << 32) ^ ((weeks as u64) << 8) ^ slot as u64;
+                    goat_core::generation::generate_player_biased(
+                        key,
+                        &CreationChoices {
+                            name: goat_world::history::name_from_seed(key),
+                            primary_position: [
+                                PrimaryPosition::CB,
+                                PrimaryPosition::CM,
+                                PrimaryPosition::ST,
+                            ][group as usize],
+                            primary_role: None,
+                            nationality: world.nation_name(world.clubs[club].nation).into(),
+                            club: world.clubs[club].name.clone(),
+                        },
+                        Some(&world.clubs[club].tactical_identity),
+                    )
+                });
+            roster.push(player);
+        }
+    }
+    roster
+}
+
+/// Independent native pitch session. Requests use tick and session guards.
+pub fn pitch_request(command: String) -> Result<String, String> {
+    use goat_match::pitch2d::Match;
+    use serde_json::{json, Value};
+    struct Session {
+        id: u64,
+        game: Match,
+        match_id: String,
+        names: Vec<String>,
+        revision: u64,
+        ratings: Vec<[i32; 4]>,
+        saved_dir: Option<String>,
+        tick: usize,
+        initial: Option<Match>,
+        commands: Vec<Value>,
+        previous: Option<(Match, usize, usize)>,
+    }
+    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+    let v: Value = serde_json::from_str(&command).map_err(|e| e.to_string())?;
+    let mut guard = SESSION.lock().map_err(|_| "Session locked")?;
+    if let Some(dir) = v["historyDir"].as_str() {
+        if v["listReports"] == true {
+            return crate::pitch_history::list(dir);
+        }
+        if let Some(id) = v["replayReport"].as_str() {
+            let report: Value = serde_json::from_str(&crate::pitch_history::load(dir, id)?)
+                .map_err(|e| e.to_string())?;
+            let (actions, teams) = crate::pitch_history::replay(&report)?;
+            return Ok(json!({"teams":teams,"actions":actions}).to_string());
+        }
+        if let Some(id) = v["loadReport"].as_str() {
+            return crate::pitch_history::load(dir, id);
+        }
+    }
+    if let Some(seed) = v["seed"].as_u64() {
+        if v.get("engineVersion")
+            .is_some_and(|version| !matches!(version.as_u64(), Some(1 | 2)))
+        {
+            return Err("Unsupported pitch engine version".into());
+        }
+        let id = guard.as_ref().map_or(1, |s| s.id + 1);
+        let demo = match v.get("shortDemo").and_then(Value::as_str) {
+            None => None,
+            Some("hold") => Some(false),
+            Some("run") => Some(true),
+            Some(_) => return Err("Unknown short demo".into()),
+        };
+        if demo.is_some() && v["training"] == true {
+            return Err("Short demo has its own clock".into());
+        }
+        let mut game = Match::new(seed as u32, true, demo);
+        if v["mobileRules"]==true {game.enable_mobile_rules();}
+        if v["shortClock"]==true && v["training"]!=true && demo.is_none() {game.enable_short_clock();}
+        if v["engineVersion"] == 2 {
+            game.enable_version_two();
+        }
+        let controlled = match v.get("role").and_then(Value::as_str).unwrap_or("forward") {
+            "forward" => 9,
+            "midfielder" => 6,
+            "defender" => 2,
+            _ => return Err("Unknown pitch role".into()),
+        };
+        game.set_controlled_outfielder(controlled)?;
+        if v["training"] == true {
+            game.enable_training();
+        }
+        let wide_mode = v["wideMode"].as_str();
+        let controlled = match wide_mode {
+            Some("central") if v["training"] == true && v["engineVersion"] == 2 => {
+                game.enable_central_training()
+            }
+            None => controlled,
+            Some(mode @ ("defend" | "attackPress" | "attackCover")) if v["training"] == true => {
+                game.enable_wide_training(mode == "defend", mode == "attackCover")
+            }
+            _ => return Err("Unknown wide training mode".into()),
+        };
+        let roster_slot = if wide_mode.is_some_and(|m| m != "central") {
+            8
+        } else {
+            controlled
+        };
+        let roster = match v
+            .get("scenario")
+            .and_then(Value::as_str)
+            .unwrap_or("career")
+        {
+            "career" => {
+                let active = GAME.lock().map_err(|_| "Career locked")?;
+                let saved = if active.is_none() {
+                    v["savePath"]
+                        .as_str()
+                        .and_then(|path| goat_save::save::load_from_file(path).ok())
+                        .map(|data| {
+                            goat_save::save::to_world_state(&data, &get_world(data.world_seed))
+                        })
+                } else {
+                    None
+                };
+                pitch_lineup(seed as u32, roster_slot, active.as_ref().or(saved.as_ref()))
+            }
+            mode @ ("strongWeak" | "strongStrong") => {
+                let mut roster = pitch_lineup(seed as u32, roster_slot, None);
+                crate::pitch_fixture::set_strength(
+                    &mut roster,
+                    [85, if mode == "strongWeak" { 35 } else { 85 }],
+                );
+                roster
+            }
+            _ => return Err("Unknown pitch scenario".into()),
+        };
+        for (slot, player) in roster.iter().enumerate() {
+            game.set_player(slot, player);
+        }
+        let names: Vec<_> = roster.iter().map(|p| &p.name).collect();
+        let ratings: Vec<_> = roster
+            .iter()
+            .map(|player| {
+                [
+                    AttrId::SprintSpeed,
+                    AttrId::ShortPassing,
+                    AttrId::Finishing,
+                    AttrId::Reactions,
+                ]
+                .map(|attr| player.current[attr as usize].to_int())
+            })
+            .collect();
+        let mut history_ratings = ratings.clone();
+        let mut history_names: Vec<_> = roster.iter().map(|p| p.name.clone()).collect();
+        if v["engineVersion"] == 2 && v["training"] != true {
+            let mut reserves = pitch_lineup((seed as u32).wrapping_add(1), roster_slot, None);
+            match v["scenario"].as_str() {
+                Some("strongWeak") => crate::pitch_fixture::set_strength(&mut reserves, [85, 35]),
+                Some("strongStrong") => crate::pitch_fixture::set_strength(&mut reserves, [85, 85]),
+                _ => (),
+            }
+            for team in 0..2 {
+                for role in [0, 2, 4, 6, 7, 9, 10] {
+                    let player = &reserves[11 * team + role];
+                    game.register_reserve(team, player)?;
+                    history_names.push(player.name.clone());
+                    history_ratings.push(
+                        [
+                            AttrId::SprintSpeed,
+                            AttrId::ShortPassing,
+                            AttrId::Finishing,
+                            AttrId::Reactions,
+                        ]
+                        .map(|attr| player.current[attr as usize].to_int()),
+                    );
+                }
+            }
+        }
+        let initial = (v["engineVersion"] == 2 && v["training"] != true).then(|| game.clone());
+        let batch = game.advance(None)?;
+        *guard = Some(Session {
+            id,
+            game,
+            tick: batch.frames.len() - 1,
+            previous: None,
+            ratings: history_ratings,
+            names: history_names,
+            initial,
+            commands: Vec::new(),
+            revision: 0,
+            saved_dir: None,
+            match_id: format!(
+                "{}-{id}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_nanos()
+            ),
+        });
+        return serde_json::to_string(&(id, batch, names, ratings, controlled))
+            .map_err(|e| e.to_string());
+    }
+    let s = guard.as_mut().ok_or("No session")?;
+    if v["id"] == s.id && v["sync"] == true {
+        let mut state = s
+            .game
+            .cursor_state(s.tick)
+            .ok_or("Unsupported legacy sync")?;
+        let ids = state["identities"].as_array().ok_or("Missing lineup")?;
+        let names: Vec<_> = ids
+            .iter()
+            .map(|id| &s.names[id.as_u64().unwrap() as usize])
+            .collect();
+        let ratings: Vec<_> = ids
+            .iter()
+            .map(|id| s.ratings[id.as_u64().unwrap() as usize])
+            .collect();
+        state["names"] = json!(names);
+        state["ratings"] = json!(ratings);
+        return Ok(state.to_string());
+    }
+    if v["id"] != s.id || v["tick"] != s.tick {
+        return Err("Stale session".into());
+    }
+    if let Some(team) = v["bench"].as_u64() {
+        let reserves: Vec<_> = s
+            .game
+            .reserves_for(team as usize)
+            .into_iter()
+            .map(|id| json!({"id":id,"name":s.names[id]}))
+            .collect();
+        return Ok(json!(reserves).to_string());
+    }
+    if let Some(slot) = v["substitute"].as_u64() {
+        let reserve = v["reserve"].as_u64().ok_or("Missing reserve")? as usize;
+        let before = (s.game.clone(), s.tick, s.commands.len());
+        s.game.substitute(slot as usize, reserve)?;
+        s.commands
+            .push(json!({"tick":s.tick,"substitute":slot,"reserve":reserve}));
+        s.previous = Some(before);
+        return Ok(
+            json!({"id":reserve,"name":s.names[reserve],"ratings":s.ratings[reserve]}).to_string(),
+        );
+    }
+    if v["saveReport"] == true {
+        if !s.game.is_report_ready() {
+            return Err("Match has no full-time report".into());
+        }
+        let report = json!({"version":2,"id":s.match_id,"revision":s.revision,"names":s.names,"firstHalfTicks":s.game.first_half_ticks(),"clockScale":s.game.clock_scale(),"deadSpans":s.game.dead_spans(),"initial":s.initial,"digest":s.game.state_digest().map_err(|e|e.to_string())?,"commands":s.commands,"teams":s.game.totals(),"actions":s.game.records(),"details":s.game.report_details()});
+        let dir = v["historyDir"]
+            .as_str()
+            .ok_or("Missing history directory")?;
+        crate::pitch_history::save(dir, &s.match_id, &report)?;
+        s.saved_dir = Some(dir.to_owned());
+        return Ok(report.to_string());
+    }
+    if let Some(x) = v["x"].as_f64() {
+        return Ok(json!(s.game.point_options(x, v["y"].as_f64().ok_or("Invalid y")?)).to_string());
+    }
+    if v["undo"] == true {
+        if s.previous.is_some() {
+            if let Some(dir) = &s.saved_dir {
+                crate::pitch_history::retract(dir, &s.match_id)?;
+                s.saved_dir = None;
+            }
+        }
+        let (game, tick, cursor) = s.previous.take().ok_or("No previous decision")?;
+        s.commands.truncate(cursor);
+        s.revision += 1;
+        s.game = game;
+        s.tick = tick;
+        return Ok(json!(tick).to_string());
+    }
+    if v["continue"] == true {
+        if !s.game.can_continue() {
+            return Err("No training continuation pending".into());
+        }
+        let batch = s.game.advance(None)?;
+        s.tick += batch.frames.len();
+        return serde_json::to_string(&batch).map_err(|e| e.to_string());
+    }
+    let previous = (s.game.clone(), s.tick, s.commands.len());
+    let batch = s
+        .game
+        .advance(Some(v.get("pick").ok_or("Missing action")?))?;
+    if s.initial.is_some() {
+        s.commands.push(json!({"tick":s.tick,"pick":v["pick"]}));
+    }
+    s.previous = Some(previous);
+    s.tick += batch.frames.len();
+    serde_json::to_string(&batch).map_err(|e| e.to_string())
 }

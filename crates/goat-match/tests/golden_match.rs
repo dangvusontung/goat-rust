@@ -37,6 +37,7 @@ fn forward_attrs() -> [Fixed; NUM_ATTRS] {
     let c = CreationChoices {
         name: "Test".into(),
         primary_position: PrimaryPosition::ST,
+        primary_role: None,
         nationality: "Brazilian".to_string(),
         club: "Riverside Town".into(),
     };
@@ -47,6 +48,7 @@ fn forward_fam() -> [goat_core::roles::FamiliarityTier; goat_core::roles::NUM_RO
     let c = CreationChoices {
         name: "Test".into(),
         primary_position: PrimaryPosition::ST,
+        primary_role: None,
         nationality: "Brazilian".to_string(),
         club: "Riverside Town".into(),
     };
@@ -838,7 +840,16 @@ fn unified_default_decisions_replay_and_finish_after_dismissal() {
             early_reds += 1;
             assert_eq!(live.minute, 90);
             assert!(!live.pc_on_pitch);
-            assert_eq!(live.setup.own_squad.players.len(), 10);
+            let teammate_reds = r
+                .moments
+                .iter()
+                .filter(|m| {
+                    m.beat_id == "teammate_confrontation"
+                        && m.outcome_text.ends_with("Your teammate is sent off.")
+                })
+                .count();
+            let remaining = 10 - teammate_reds;
+            assert_eq!(live.setup.own_squad.players.len(), remaining);
             for opportunity in r
                 .opportunities
                 .iter()
@@ -849,7 +860,7 @@ fn unified_default_decisions_replay_and_finish_after_dismissal() {
                     goat_match::beats::GoalActor::Npc(_)
                 ));
                 if opportunity.opportunity.side == 0 {
-                    assert_eq!(opportunity.opportunity.players, 10);
+                    assert_eq!(opportunity.opportunity.players as usize, remaining);
                 }
                 post_red_goals += u32::from(opportunity.goal);
             }
@@ -982,4 +993,67 @@ fn named_npc_minutes_include_substitution_stints_and_bench_dnps() {
         }
     }
     assert!(substitutions > 0);
+}
+
+#[test]
+fn unified_confrontations_allow_manual_or_automatic_resolution() {
+    use goat_match::sim::{advance_beat, auto_play_match_unified, start_match_unified};
+    let library = lib();
+    let mut rng = GoatRng::new(23);
+    let mut state = start_match_unified(&library, balanced_setup(), &mut rng);
+    while state
+        .current_beat()
+        .is_some_and(|b| b.situation_id != "teammate_confrontation")
+    {
+        let idx = state.automatic_choice();
+        state = advance_beat(state, idx, &library, &mut rng);
+    }
+    assert_eq!(state.minute, 76);
+    assert_eq!(state.current_beat().unwrap().choices.len(), 4);
+    let previous = state.moments.len();
+    for idx in 0..4 {
+        let next = advance_beat(state.clone(), idx, &library, &mut rng.clone());
+        let moment = &next.moments[previous];
+        assert_eq!(
+            (moment.minute, moment.choice_idx, moment.beat_id.as_str()),
+            (76, idx, "teammate_confrontation")
+        );
+        assert!(moment.goal_event.is_none());
+    }
+    let sent_off = (0..32)
+        .map(|seed| advance_beat(state.clone(), 2, &library, &mut GoatRng::new(seed)))
+        .find(|m| {
+            m.moments[previous]
+                .outcome_text
+                .contains("You are sent off")
+        })
+        .unwrap();
+    assert!(sent_off.red_card && !sent_off.pc_on_pitch);
+    assert_eq!(sent_off.minute, 90);
+    assert!(sent_off.setup.own_squad.players.iter().all(|p| !p.is_pc));
+    assert!(sent_off.moments[previous + 1..]
+        .iter()
+        .all(|m| !m.is_action));
+    while !state.is_complete {
+        let idx = state.automatic_choice();
+        state = advance_beat(state, idx, &library, &mut rng);
+    }
+    let played = state.final_result.unwrap();
+    let skipped = auto_play_match_unified(&library, balanced_setup(), &mut GoatRng::new(23));
+    assert_eq!(
+        (played.goals_for, played.goals_against, played.player_output),
+        (
+            skipped.goals_for,
+            skipped.goals_against,
+            skipped.player_output
+        )
+    );
+    assert_eq!(played.opportunities, skipped.opportunities);
+    let moments = |r: &goat_match::sim::MatchResult| {
+        r.moments
+            .iter()
+            .map(|m| (m.minute, m.choice_idx, m.outcome_text.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(moments(&played), moments(&skipped));
 }

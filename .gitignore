@@ -6,3 +6,16 @@ web/pkg-node/
 **/.DS_Store
 /diary/
 /logs/
+/dist/
+**/build/
+**/.dart_tool/
+**/.gradle/
+**/flutter/ephemeral/
+**/android/local.properties
+**/android/key.properties
+**/android/.cxx/
+**/ios/Flutter/Generated.xcconfig
+**/ios/Flutter/flutter_export_environment.sh
+**/build.log
+**/build2.log
+/spikes/005-match-2d/pitch-wasm.js

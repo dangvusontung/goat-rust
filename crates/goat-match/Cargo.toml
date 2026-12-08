@@ -9,4 +9,8 @@ goat-fixed  = { path = "../goat-fixed"  }
 goat-core   = { path = "../goat-core"   }
 goat-traits = { path = "../goat-traits" }
 serde       = { workspace = true }
-serde_json  = { workspace = true }
+serde_json  = { workspace = true, features = ["float_roundtrip"] }
+
+[[example]]
+name = "pitch_web"
+crate-type = ["cdylib"]

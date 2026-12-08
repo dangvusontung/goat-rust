@@ -38,6 +38,7 @@ fn profile(att: i32, mid: i32, def: i32) -> TacticalProfile {
 /// the team is often trailing and the manager turns to his bench.
 fn setup_with_subs(sub: SubContext, pc_attr: i32) -> MatchSetup {
     let c = CreationChoices {
+        primary_role: None,
         name: "Test".into(),
         primary_position: PrimaryPosition::ST,
         nationality: "Brazilian".to_string(),
@@ -231,6 +232,7 @@ fn minutes_weighting_and_harness_parity() {
 /// team's bench with zero trust; whether he plays is irrelevant here.
 fn chasing_setup(with_bench: bool) -> MatchSetup {
     let c = CreationChoices {
+        primary_role: None,
         name: "Test".into(),
         primary_position: PrimaryPosition::ST,
         nationality: "Brazilian".to_string(),

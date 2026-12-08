@@ -12,6 +12,7 @@ fn state() -> WorldState {
         Intent::CreatePlayer {
             seed: 42,
             choices: CreationChoices {
+                primary_role: None,
                 name: "Calendar".into(),
                 primary_position: PrimaryPosition::ST,
                 nationality: "England".into(),

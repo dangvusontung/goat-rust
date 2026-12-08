@@ -100,7 +100,26 @@ fn pc_position_family(pc_position: u8) -> u8 {
     }
 }
 
+mod career_trial;
+mod match_trial;
+
 fn main() {
+    // RAM-only trials must exit before opening the career save directory.
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--match-trial") => {
+            if let Err(error) = match_trial::run(args) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        Some("--promise-trial") => {
+            career_trial::run();
+            return;
+        }
+        _ => {}
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -334,6 +353,7 @@ fn run_new_game(
     let nationality = world.nation_name(world.clubs[club_id].nation).to_string();
     let club_name = world.clubs[club_id].name.clone();
     let choices = CreationChoices {
+        primary_role: None,
         name,
         primary_position,
         nationality: nationality.clone(),
@@ -1401,6 +1421,7 @@ fn run_game_loop(
                 }
                 "V" => {
                     let choices = CreationChoices {
+                        primary_role: None,
                         name: view.name.clone(),
                         primary_position: PrimaryPosition::from_u8(state.pc_position)
                             .unwrap_or(PrimaryPosition::ST),
@@ -5287,12 +5308,7 @@ fn run_dated_competition_loop(
                 };
                 input.trim().parse::<usize>().unwrap_or(1).saturating_sub(1)
             } else {
-                active.current_beat().map_or(0, |beat| {
-                    goat_match::contest::auto_pick_generated_choice(
-                        &beat.choices,
-                        &active.setup.player_attrs,
-                    )
-                })
+                active.automatic_choice()
             };
             active = advance_beat(active, choice, lib, &mut rng);
         }

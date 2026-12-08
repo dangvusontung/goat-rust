@@ -1,0 +1,2 @@
+target_arch,ticks,p50_us,p95_us,max_us
+x86_64,148039,8.499,13.435,7378.363

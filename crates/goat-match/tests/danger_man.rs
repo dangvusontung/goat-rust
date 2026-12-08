@@ -39,6 +39,7 @@ fn profile(att: i32, mid: i32, def: i32) -> TacticalProfile {
 /// is `opp_str` — strong opponents field a danger man, weak ones don't.
 fn setup_cb(opp_str: u8) -> MatchSetup {
     let c = CreationChoices {
+        primary_role: None,
         name: "Test".into(),
         primary_position: PrimaryPosition::CB,
         nationality: "Brazilian".to_string(),

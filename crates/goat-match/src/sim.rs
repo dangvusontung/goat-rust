@@ -29,6 +29,7 @@ use crate::beats::{
 use crate::beats_data::{RawAction, RawBeatLibrary, RawOutcome, RawSituation};
 use crate::contest::{auto_pick_generated_choice, resolve_contest};
 use crate::discipline::{red_mist_roll, resolve_card, FoulRisk, RefPersonality};
+mod confrontation;
 use crate::headspace::Headspace;
 use crate::squad::{SquadPlayer, SquadSheet, POS_DEF, POS_FWD, POS_MID};
 
@@ -772,6 +773,7 @@ pub struct ActiveMatchState {
     pub final_result: Option<MatchResult>,
     /// Beat waiting for a player decision; `None` while the flow auto-runs.
     current: Option<GeneratedBeat>,
+    confrontation: confrontation::Confrontation,
     /// Frustration flag: next tick forces a reckless defend beat.
     force_reckless: bool,
     /// Response surge: ticks remaining of the conceding side's post-goal push.
@@ -791,6 +793,14 @@ impl MatchResult {
 }
 
 impl ActiveMatchState {
+    /// The choice the career skip policy would make at this decision.
+    pub fn automatic_choice(&self) -> usize {
+        confrontation::auto_choice(self).unwrap_or_else(|| {
+            self.current_beat().map_or(0, |beat| {
+                auto_pick_generated_choice(&beat.choices, &self.setup.player_attrs)
+            })
+        })
+    }
     /// The user's resolved decision precedes automatic follow-ups and NPC intervals.
     pub fn choice_moment_since(&self, previous_len: usize) -> Option<&MomentSummary> {
         self.moments
@@ -960,6 +970,7 @@ fn initialize_match(
         is_complete: false,
         final_result: None,
         current: None,
+        confrontation: Default::default(),
         force_reckless: false,
         response_ticks: 0,
         response_side: Possession::Opp,
@@ -982,6 +993,13 @@ pub fn advance_beat(
     };
 
     let choice_idx = choice_idx.min(beat.choices.len().saturating_sub(1));
+    if ms.confrontation.teammate.is_some() {
+        confrontation::resolve(&mut ms, beat, choice_idx, rng);
+        run_until_decision(&mut ms, lib, rng);
+        return ms;
+    }
+    let previous_yellows = ms.yellow_cards;
+    let first_moment = ms.moments.len();
     resolve_choice(&mut ms, &beat, choice_idx, lib, rng, 0);
     if ms.is_complete {
         return ms; // explicit legacy red-card stopping behavior
@@ -1015,6 +1033,16 @@ pub fn advance_beat(
         finish_pending_opportunity(&mut ms, lib, rng);
         if ms.minute >= FULL_TIME {
             finalize(&mut ms);
+            return ms;
+        }
+        let late_challenge = beat.choices[choice_idx].foul_serious
+            && ms
+                .choice_moment_since(first_moment)
+                .is_some_and(|moment| !moment.success);
+        if ms.pc_on_pitch
+            && (ms.yellow_cards > previous_yellows || late_challenge)
+            && confrontation::offer(&mut ms)
+        {
             return ms;
         }
     }
@@ -1132,9 +1160,7 @@ pub fn auto_play_match_unified_with_options(
         let idx = if options.first_choice {
             0
         } else {
-            ms.current_beat()
-                .map(|b| auto_pick_generated_choice(&b.choices, &ms.setup.player_attrs))
-                .unwrap_or(0)
+            ms.automatic_choice()
         };
         ms = advance_beat(ms, idx, lib, rng);
     }

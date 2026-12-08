@@ -338,7 +338,10 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_creation_seed: state.pc_creation_seed,
         pc_name: view.name.clone(),
         pc_position: state.pc_position,
-        pc_nationality_idx: 0u8,
+        // Zero was written by older saves. Country codes use the stable nation order plus one.
+        pc_nationality_idx: goat_world::nationalities()
+            .position(|name| name == state.pc_nationality)
+            .map_or(0, |i| i as u8 + 1),
         pc_club_idx: state.pc_club_idx,
         pc_div_idx: state.pc_div_idx,
         pc_current_attrs: current_attrs,
@@ -793,12 +796,18 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     use goat_world::layout::facilities_mult;
 
     let club = &world.clubs[data.pc_club_idx as usize];
-    let nationality = world.nation_name(club.nation).to_string();
+    let nationality = data
+        .pc_nationality_idx
+        .checked_sub(1)
+        .and_then(|i| goat_world::nationalities().nth(i as usize))
+        .unwrap_or_else(|| world.nation_name(club.nation))
+        .to_owned();
     let primary_position =
         PrimaryPosition::from_u8(data.pc_position).unwrap_or(PrimaryPosition::ST);
     let choices = CreationChoices {
         name: data.pc_name.clone(),
         primary_position,
+        primary_role: None,
         nationality: nationality.clone(),
         club: club.name.clone(),
     };
