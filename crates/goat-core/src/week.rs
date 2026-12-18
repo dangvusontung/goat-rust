@@ -65,6 +65,15 @@ pub struct Routine {
     pub intensity: Intensity,
 }
 
+impl Routine {
+    /// A focus is a set, with the first choice kept as the breakthrough target.
+    pub fn unique_focus(mut self) -> Self {
+        let mut seen = [false; crate::attrs::NUM_ATTRS];
+        self.focus_attrs.retain(|a| !std::mem::replace(&mut seen[*a as usize], true));
+        self
+    }
+}
+
 impl Default for Routine {
     /// Default routine: medium intensity, no focus attrs (recovery-only week).
     fn default() -> Self {

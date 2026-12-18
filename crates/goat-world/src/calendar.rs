@@ -8,6 +8,66 @@
 //! All data is static — nothing is stored, everything is recomputed.
 
 use crate::fixtures::ROUNDS_PER_SEASON;
+use goat_core::state::{reduce, Intent, WorldState};
+use goat_rng::GoatRng;
+
+/// Age advances before a trained fixture, so only use age to position the
+/// preseason. The next unplayed round owns the grid during competition.
+pub fn season_week(s: &WorldState) -> u32 {
+    let start = goat_core::tuning::START_AGE_WEEKS
+        .saturating_add(s.season_number.saturating_sub(1).saturating_mul(52));
+    s.pc_player_id
+        .map_or(0, |id| s.players.get_age_weeks(id).saturating_sub(start))
+}
+
+pub fn in_pre_season(s: &WorldState) -> bool {
+    s.season_number > 0 && s.season_round == 0 && season_week(s) < PRE_SEASON_WEEKS as u32
+}
+
+pub fn current_week(s: &WorldState) -> usize {
+    if s.season_number == 0 {
+        0
+    } else if in_pre_season(s) {
+        season_week(s) as usize
+    } else {
+        round_to_week((s.season_round as usize).min(ROUNDS_PER_SEASON - 1))
+    }
+}
+
+pub fn league_ready(s: &WorldState) -> bool {
+    s.weekly_round_open(ROUNDS_PER_SEASON as u32) && !in_pre_season(s)
+}
+
+/// Stop at the opener, an event, or the first unresolved fixture. Reseeding
+/// per tick makes fast-forward equivalent to repeated single-week commands.
+pub fn advance_training(mut s: WorldState, requested: u32) -> WorldState {
+    if !s.weekly_round_open(ROUNDS_PER_SEASON as u32) {
+        return s;
+    }
+    let Some(id) = s.pc_player_id else { return s };
+    let preseason = in_pre_season(&s);
+    let limit = if preseason {
+        PRE_SEASON_WEEKS as u32 - season_week(&s)
+    } else {
+        u32::from(!s.pc_week_training_done)
+    };
+    let mut flashes = Vec::new();
+    for _ in 0..requested.min(limit) {
+        let seed = (s.players.get_age_weeks(id) as u64).wrapping_mul(6364136223846793005);
+        s = reduce(s, Intent::AdvanceWeeks { n: 1 }, &mut GoatRng::new(seed));
+        if preseason {
+            s.pc_week_training_done = false;
+        }
+        flashes.append(&mut s.last_week_flashpoints);
+        if !s.last_week_events.is_empty() {
+            break;
+        }
+    }
+    if requested.min(limit) > 0 {
+        s.last_week_flashpoints = flashes;
+    }
+    s
+}
 
 /// Total calendar weeks spanned by one season: 7 pre-season weeks + the 38-week
 /// competition grid. Pre-season is real, ticked content (train / rest /

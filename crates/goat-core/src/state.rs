@@ -23,6 +23,25 @@ use crate::tuning::{ENERGY_START, START_AGE_WEEKS};
 use crate::tuning::{FAM_XP_AWKWARD, FAM_XP_COMPETENT, FAM_XP_UNCONVINCING};
 use crate::week::{DevelopmentEvent, Routine};
 
+/// A completed international break, retained through settlement and retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NationalWindow {
+    pub called_up: bool,
+    pub starts: u32,
+    pub goals: u32,
+    pub team_matches: u32,
+    pub team_goals: u32,
+    pub champion: bool,
+}
+
+/// Final standings of the played division, pending domestic promotion after
+/// a signing across tiers. The live table already shows the new club's league.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayedDivision {
+    pub division: u8,
+    pub table_raw: [u32; 100],
+}
+
 /// The entire world state for a single save.
 #[derive(Debug, Clone)]
 pub struct WorldState {
@@ -159,6 +178,8 @@ pub struct WorldState {
     pub pc_league_titles: u32,
     pub pc_clubs_served: u32,
     pub pc_longest_club_tenure: u32,
+    pub pc_current_club_tenure: u32,
+    pub pc_moved_this_window: bool,
     // ── Pantheon raw-signal evidence (Design round 1) ─────────────────────────
     /// Cumulative count of matches with pc_output >= STANDOUT_OUTPUT_THRESHOLD, career-wide.
     /// Feeds the Eye-Test Romantics school directly (raw "moments", not a season average).
@@ -183,6 +204,7 @@ pub struct WorldState {
     pub pc_career_caps: u32,
     /// This season's caps, live — folded into pc_career_caps only at ApplySeasonEndLegacy.
     pub pc_season_caps: u32,
+    pub national_window: Option<NationalWindow>,
     /// Goals scored while capped for the national team, career-wide.
     pub pc_career_international_goals: u32,
     /// This season's international goals, live — folded at ApplySeasonEndLegacy.
@@ -281,7 +303,9 @@ pub struct WorldState {
     /// (pre-first-promotion, or a pre-v18 save). Path-dependent — driven by the
     /// PC league's REAL played results — so persisted; the one piece of league
     /// structure that cannot be regenerated from `world_seed`.
+    /// Additional blocks of 60 IDs retain prior nations in tier order. Active nation first.
     pub pc_nation_membership: Vec<u32>,
+    pub pending_played_division: Option<Box<PlayedDivision>>,
     /// Calendar flashpoints (window openings) surfaced by the most recent week tick.
     pub last_week_flashpoints: Vec<CalendarFlashpoint>,
     /// The PC's current-season orbit fixtures (league this slice; cup/continental/
@@ -412,6 +436,94 @@ impl WorldState {
         }
         view
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeeklyAbsence {
+    Suspended,
+    Injured,
+}
+
+impl WeeklyAbsence {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Suspended => "SUSPENDED",
+            Self::Injured => "INJURED",
+        }
+    }
+}
+
+impl WorldState {
+    /// Absence affects the player, not the club's obligation to play.
+    pub fn weekly_absence(&self, competition: goat_calendar::CompetitionId) -> Option<WeeklyAbsence> {
+        if self.pc_suspension_matches_remaining(competition) > 0 {
+            Some(WeeklyAbsence::Suspended)
+        } else if self.pc_player_id.is_some_and(|id| self.players.get_injury_weeks(id) > 0) {
+            Some(WeeklyAbsence::Injured)
+        } else {
+            None
+        }
+    }
+
+
+    /// Weekly career only. Both counters already survive save/load. Keep the
+    /// final round's stats visible for awards without banking them twice.
+    pub fn season_banked(&self) -> bool {
+        self.season_number > 0 && self.pc_seasons_played >= self.season_number
+    }
+
+    pub fn can_settle_weekly_season(&self, rounds: u32) -> bool {
+        !self.pc_retired && self.season_number > 0
+            && self.season_round >= rounds && !self.season_banked()
+    }
+
+    pub fn can_start_next_weekly_season(&self, rounds: u32) -> bool {
+        !self.pc_retired && self.season_round >= rounds && self.season_banked()
+            && !should_retire(self)
+    }
+
+    /// Evaluate §8.6 only after the last wage and Legacy have been banked.
+    /// Keep the completed season available to the awards screen. This also
+    /// closes saves paid by older clients that did not set the retirement flag.
+    pub fn finish_weekly_retirement(&mut self, rounds: u32) {
+        if self.season_round >= rounds && self.season_banked() && should_retire(self) {
+            self.pc_retired = true;
+        }
+    }
+
+    /// Finish summer before either client changes the league pyramid. A
+    /// birthday can end the career even when the last fixture did not.
+    pub fn prepare_weekly_opener(mut self, rounds: u32) -> Self {
+        self.finish_weekly_retirement(rounds);
+        if self.can_start_next_weekly_season(rounds) {
+            self = self.finish_summer();
+            self.finish_weekly_retirement(rounds);
+        }
+        self
+    }
+
+    fn finish_summer(mut self) -> Self {
+        // Dated careers already advance through the real summer in advance_to_date.
+        if self.dated_calendar {
+            return self;
+        }
+        let Some(id) = self.pc_player_id else { return self };
+        let target = START_AGE_WEEKS + self.season_number * 52;
+        if self.players.get_age_weeks(id) >= target {
+            return self;
+        }
+        let mut flashpoints = Vec::new();
+        while self.players.get_age_weeks(id) < target {
+            self = tick_one_rest_week(self);
+            flashpoints.append(&mut self.last_week_flashpoints);
+        }
+        self.last_week_flashpoints = flashpoints;
+        self
+    }
+
+    pub fn weekly_round_open(&self, rounds: u32) -> bool {
+        !self.pc_retired && self.season_number > 0 && self.season_round < rounds
+    }
 
     pub fn new() -> Self {
         Self {
@@ -466,6 +578,8 @@ impl WorldState {
             pc_league_titles: 0,
             pc_clubs_served: 1,
             pc_longest_club_tenure: 0,
+            pc_current_club_tenure: 0,
+            pc_moved_this_window: false,
             pc_career_standout_matches: 0,
             pc_season_standout_matches: 0,
             pc_career_best_ovr: 0,
@@ -473,6 +587,7 @@ impl WorldState {
             pc_season_transfer_requests: 0,
             pc_career_caps: 0,
             pc_season_caps: 0,
+            national_window: None,
             pc_career_international_goals: 0,
             pc_season_international_goals: 0,
             pc_career_world_cups_won: 0,
@@ -508,6 +623,7 @@ impl WorldState {
             // their dates exactly.
             career_base_year: 2025,
             pc_nation_membership: Vec::new(),
+            pending_played_division: None,
             last_week_flashpoints: Vec::new(),
             pc_season_fixtures: Vec::new(),
             orbit_records: Vec::new(),
@@ -1096,6 +1212,13 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state
         }
 
+        // Late development and match updates cannot change a retired PC.
+        Intent::ApplyAttrDelta { player_id, .. }
+            if state.pc_retired && state.pc_player_id == Some(player_id) =>
+        {
+            state
+        }
+        Intent::ApplyMatchResult { .. } if state.pc_retired => state,
         Intent::ApplyAttrDelta {
             player_id,
             attr,
@@ -1109,8 +1232,13 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state
         }
 
+        Intent::SetRoutine { .. } | Intent::AdvanceWeek | Intent::AdvanceWeeks { .. }
+            if state.pc_retired =>
+        {
+            state
+        }
         Intent::SetRoutine { routine } => {
-            state.pc_routine = routine;
+            state.pc_routine = routine.unique_focus();
             state
         }
 
@@ -1272,8 +1400,9 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             if season_avg > state.pc_best_season_avg_output {
                 state.pc_best_season_avg_output = season_avg;
             }
-            // Update longest tenure (PC is always at same club for now).
-            state.pc_longest_club_tenure += 1;
+            state.pc_current_club_tenure += 1;
+            state.pc_longest_club_tenure =
+                state.pc_longest_club_tenure.max(state.pc_current_club_tenure);
             // Update reputation.
             state.pc_sporting_rep = new_sporting_rep;
             state.pc_club_fan_rep = new_club_fan_rep;
@@ -1308,7 +1437,12 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
 
         Intent::AgitateForTransfer => {
             state.pc_power_ladder = (state.pc_power_ladder + 1).min(3);
-            state.pc_season_transfer_requests += 1;
+            // The awards screen banks season totals before the transfer window.
+            if state.season_banked() {
+                state.pc_career_transfer_requests += 1;
+            } else {
+                state.pc_season_transfer_requests += 1;
+            }
             // Each rung burns Character rep (tightens officiating).
             state.pc_discipline_rep = (state.pc_discipline_rep + 8).min(100);
             // The manager takes agitation personally (PA2 M1.5).
@@ -1372,14 +1506,18 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state.pc_power_ladder = 0;
             state.pc_savings += fee_bonus;
             state.pc_clubs_served += 1;
+            state.pc_current_club_tenure = 0;
+            state.pc_moved_this_window = true;
             // Reset club fan rep when leaving (fresh start at new club).
             state.pc_club_fan_rep = 40;
             state
         }
 
         Intent::CollectWage => {
-            state.pc_savings += state.pc_wage_annual;
-            state.pc_savings -= crate::staff::personal_staff_wages(&state.pc_personal_staff);
+            let staff = crate::staff::personal_staff_wages(&state.pc_personal_staff);
+            state.pc_savings = (state.pc_savings as i128 + state.pc_wage_annual as i128
+                - staff as i128)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
             if state.pc_contract_seasons_left > 0 {
                 state.pc_contract_seasons_left -= 1;
             }
@@ -1402,6 +1540,18 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state
         }
 
+        Intent::SetDevInvestment { .. }
+        | Intent::SetMarketability { .. }
+        | Intent::ApplyLifeEvent { .. }
+        | Intent::RespondToMedia { .. }
+        | Intent::SignSponsor { .. }
+        | Intent::InvestInBusiness { .. }
+        | Intent::SettleSeasonEconomy { .. }
+            if state.pc_retired =>
+        {
+            state
+        }
+
         Intent::SetDevInvestment { level } => {
             state.pc_dev_invest_level = level.min(3);
             state
@@ -1418,7 +1568,7 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             };
             let t = (thread as usize).min(2);
             let before = state.pc_relationships[t];
-            let after = (before + delta).clamp(0, 100);
+            let after = before.saturating_add(delta).clamp(0, 100);
             state.pc_relationships[t] = after;
             // Crossing into rupture territory triggers a scandal (once, on the way down).
             if before >= RELATIONSHIP_RUPTURE_THRESHOLD && after < RELATIONSHIP_RUPTURE_THRESHOLD {
@@ -1446,7 +1596,9 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
                 LIFESTYLE_NUDGE_PER_SPONSOR_TIER, LIFESTYLE_SCORE_MAX, LIFESTYLE_SCORE_MIN,
                 OVERCOMMERCIAL_REP_PENALTY, SPONSOR_TIER_THRESHOLDS,
             };
-            let tier = tier.min(3);
+            if tier > 3 || tier == state.pc_sponsor_tier {
+                return state;
+            }
             if tier == 0 {
                 state.pc_sponsor_tier = 0;
                 return state;
@@ -1457,7 +1609,8 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
                 state.pc_sponsor_tier = tier;
                 // Over-commercialising: cashing in beyond your sporting merit dents image.
                 if state.pc_sporting_rep < needed {
-                    state.pc_sporting_rep -= OVERCOMMERCIAL_REP_PENALTY;
+                    state.pc_sporting_rep =
+                        (state.pc_sporting_rep - OVERCOMMERCIAL_REP_PENALTY).max(0);
                 }
                 // One-off lifestyle nudge (bible §8.5): more commercial exposure leans
                 // Flashy, proportional to tier.
@@ -1470,7 +1623,8 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
 
         Intent::InvestInBusiness { amount } => {
             // Move capital from savings into the business (can't invest what you don't have).
-            let moved = amount.clamp(0, state.pc_savings.max(0));
+            let room = i64::MAX.saturating_sub(state.pc_business_value);
+            let moved = amount.clamp(0, state.pc_savings.max(0).min(room));
             state.pc_savings -= moved;
             state.pc_business_value += moved;
             state
@@ -1481,21 +1635,23 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
                 BANKRUPTCY_FLOOR, DEV_INVEST_COST, INVEST_RETURN_PER_1000,
                 INVEST_VARIANCE_PER_1000, SPONSOR_INCOME, UPKEEP_BY_LIFESTYLE,
             };
-            // Income: wage + performance bonus + sponsor income.
-            state.pc_savings += state.pc_wage_annual
-                + season_bonus
-                + SPONSOR_INCOME[(state.pc_sponsor_tier as usize).min(3)];
-            // Outgoings: lifestyle upkeep + the cost of the dev-investment tier.
+            // Use the same contract decrement and staff payroll as wage-only settlement.
+            state = reduce(state, Intent::CollectWage, rng);
+            let sponsor = SPONSOR_INCOME[(state.pc_sponsor_tier as usize).min(3)];
             let upkeep = UPKEEP_BY_LIFESTYLE[(state.pc_lifestyle as usize).min(2)];
-            state.pc_savings -=
-                upkeep + DEV_INVEST_COST[(state.pc_dev_invest_level as usize).min(3)];
+            let development = DEV_INVEST_COST[(state.pc_dev_invest_level as usize).min(3)];
+            let balance = state.pc_savings as i128 + season_bonus as i128 + sponsor as i128
+                - upkeep as i128
+                - development as i128;
+            state.pc_savings = balance.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
             // Business return: baseline ± a season-specific swing (deterministic via rng).
             if state.pc_business_value > 0 {
                 let swing = rng.next_range_u64(0, (INVEST_VARIANCE_PER_1000 * 2) as u64) as i64
                     - INVEST_VARIANCE_PER_1000;
                 let rate = INVEST_RETURN_PER_1000 + swing; // tenths of a percent
-                state.pc_business_value += state.pc_business_value * rate / 1000;
-                state.pc_business_value = state.pc_business_value.max(0);
+                let capital = state.pc_business_value as i128;
+                state.pc_business_value =
+                    (capital + capital * rate as i128 / 1000).clamp(0, i64::MAX as i128) as i64;
             }
             // Bankruptcy: deep enough in the red wipes the business and flags the career.
             if state.pc_savings < BANKRUPTCY_FLOOR {
@@ -1540,16 +1696,18 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             started,
             goals,
         } => {
-            if called_up {
+            // This intent only represents starts, not substitute appearances.
+            if called_up && started && !state.pc_retired && !state.season_banked() {
                 state.pc_season_caps += 1;
-                if started {
-                    state.pc_season_international_goals += goals;
-                }
+                state.pc_season_international_goals += goals;
             }
             state
         }
 
         Intent::ApplyNationalTournamentWin { is_world_cup } => {
+            if state.pc_retired || state.season_banked() {
+                return state;
+            }
             if is_world_cup {
                 state.pc_season_world_cups_won += 1;
             } else {
@@ -1567,6 +1725,7 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
         }
 
         // ── Phase 10 handlers ────────────────────────────────────────────────────
+        Intent::Retire if state.pc_retired => state,
         Intent::Retire => {
             // Bank the running season before retiring (TASK-CORE-retire-banking,
             // option (a)): a mid-season retirement must not lose the in-progress
@@ -1575,19 +1734,21 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             // decided mid-season) and minus the season-end-only updates that need
             // caller-supplied params (rep overwrites, best-season avg, peak OVR,
             // seasons_played — a partial season is not a completed season).
-            state.pc_career_goals += state.pc_season_goals;
-            state.pc_career_assists += state.pc_season_assists;
-            state.pc_career_matches += state.pc_season_matches;
-            state.pc_career_output_sum += state.pc_season_output as i64;
-            state.pc_career_standout_matches += state.pc_season_standout_matches;
-            state.pc_career_transfer_requests += state.pc_season_transfer_requests;
-            state.pc_career_caps += state.pc_season_caps;
-            state.pc_career_international_goals += state.pc_season_international_goals;
-            state.pc_career_world_cups_won += state.pc_season_world_cups_won;
-            state.pc_career_continental_championships_won +=
-                state.pc_season_continental_championships_won;
-            state.pc_decisive_moments += state.pc_season_decisive_moments;
-            state.pc_career_clutch_index += state.pc_season_clutch_index;
+            if !state.season_banked() {
+                state.pc_career_goals += state.pc_season_goals;
+                state.pc_career_assists += state.pc_season_assists;
+                state.pc_career_matches += state.pc_season_matches;
+                state.pc_career_output_sum += state.pc_season_output as i64;
+                state.pc_career_standout_matches += state.pc_season_standout_matches;
+                state.pc_career_transfer_requests += state.pc_season_transfer_requests;
+                state.pc_career_caps += state.pc_season_caps;
+                state.pc_career_international_goals += state.pc_season_international_goals;
+                state.pc_career_world_cups_won += state.pc_season_world_cups_won;
+                state.pc_career_continental_championships_won +=
+                    state.pc_season_continental_championships_won;
+                state.pc_decisive_moments += state.pc_season_decisive_moments;
+                state.pc_career_clutch_index += state.pc_season_clutch_index;
+            }
             // Zero the banked season counters so a repeated Retire can't double-bank,
             // and so the "live career total = career_* + season_*" DTO rule keeps
             // working after retirement (season_* contributes 0).
@@ -1651,6 +1812,9 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
         }
 
         Intent::StartSeason { fixtures } => {
+            if state.pc_retired {
+                return state;
+            }
             if state.dated_calendar
                 && state.season_number > 0
                 && state.pc_epoch_day
@@ -1664,6 +1828,12 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             }
             state.pc_played_fixture_ids.clear();
             state.pc_active_fixture_id = None;
+            // Direct reducer clients also complete the old season's calendar.
+            // Weekly clients already did so before resolving league movement.
+            state = state.finish_summer();
+            state.pc_week_training_done = false;
+            state.national_window = None;
+            state.pc_moved_this_window = false;
             state.pc_season_fixtures = fixtures;
             state.season_number += 1;
             state.season_round = 0;
@@ -1682,11 +1852,8 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
             state.pc_yellow_cards_season = 0; // reset yellow cards each season
                                               // Preserve table from last season? No — start fresh each season.
             state.table_raw = [0u32; 100];
+            state.pending_played_division = None;
 
-            // ── Off-season back-fill: every season-year is exactly 52 weeks ──
-            // In-season play ticks ~41 weeks (one per round + skipped breaks);
-            // the remainder elapses here as rest weeks, so at the start of
-            // season N the invariant holds: age == START_AGE + (N−1)·52.
             if state.dated_calendar {
                 let target = state
                     .chronology()
@@ -1694,32 +1861,6 @@ pub fn reduce(mut state: WorldState, intent: Intent, rng: &mut impl RngSource) -
                     .frame(state.season_number)
                     .preparation_start;
                 state = advance_to_date(state, target, false, rng);
-                state.pc_week_training_done = false;
-            } else if let Some(pc_id) = state.pc_player_id {
-                let target = START_AGE_WEEKS + (state.season_number - 1) * 52;
-                // These backfilled weeks are the tail of the season that JUST ended
-                // (calendar-year summer, roughly day ~266-364), not the new one
-                // `season_number` was already bumped to above — a tournament
-                // season's `OffSeason` window (Design round 4, Slice 4/5; day
-                // 300-329, mid-June-mid-July) sits in exactly this range, so the
-                // calendar tick below must use the OLD season number for window
-                // cadence, or `WindowKind::OffSeason` would check the wrong
-                // (always-non-tournament, since WC/CC seasons never sit next to
-                // each other) season and never fire.
-                let just_ended_season = state.season_number - 1;
-                let new_season = state.season_number;
-                state.season_number = just_ended_season;
-                // Accumulate flashpoints across every backfilled week (mirrors
-                // `Intent::AdvanceWeeks`) — a single overwrite would lose an
-                // earlier window (e.g. `OffSeason` at day 300) to a later one
-                // (`TransferSummer` at day 330) in the same backfill.
-                let mut all_flashpoints = Vec::new();
-                while state.players.get_age_weeks(pc_id) < target {
-                    state = tick_one_rest_week(state);
-                    all_flashpoints.append(&mut state.last_week_flashpoints);
-                }
-                state.last_week_flashpoints = all_flashpoints;
-                state.season_number = new_season;
                 state.pc_week_training_done = false;
             }
             state

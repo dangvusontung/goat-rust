@@ -91,7 +91,12 @@ pub const MAGIC: &[u8; 4] = b"GOAT";
 /// v30 adds dated-market policy and PC registration/contract decisions.
 /// v31 adds fixture identity and actual dates to NPC appearance records.
 /// v32 records a rerolled player creation seed before the simulation version trailer.
-pub const VERSION: u32 = 32;
+/// v33 appends a weekly club stint and national honours, plus a pending
+/// played division when applicable. Saves without this data stay layout 32.
+pub const VERSION: u32 = 33;
+const PLAYED_TAG: u32 = u32::from_le_bytes(*b"DIVT");
+const HONOURS_TAG: u32 = u32::from_le_bytes(*b"NATL");
+const STINT_TAG: u32 = 0x5354_4E54;
 
 const CREATION_SEED_TAG: u32 = 0x5345_4544;
 
@@ -183,6 +188,8 @@ pub struct SaveData {
     pub pc_league_titles: u32,
     pub pc_clubs_served: u32,
     pub pc_longest_club_tenure: u32,
+    pub pc_current_club_tenure: u32,
+    pub pc_moved_this_window: bool,
     pub pc_sporting_rep: i32,
     pub pc_club_fan_rep: i32,
     // ── Phase 8 contract + market ─────────────────────────────────────────────
@@ -223,8 +230,13 @@ pub struct SaveData {
     // ── National-team caps (v10+, Design round 2 Doc B §B.4) ──────────────────
     pub pc_career_caps: u32,
     pub pc_season_caps: u32,
+    pub national_window: Option<goat_core::state::NationalWindow>,
     pub pc_career_international_goals: u32,
     pub pc_season_international_goals: u32,
+    pub pc_season_world_cups_won: u32,
+    pub pc_season_continental_championships_won: u32,
+    pub pc_career_world_cups_won: u32,
+    pub pc_career_continental_championships_won: u32,
     // ── Club economy (v12+, Design round 5 Doc A §Slice 1) ────────────────────
     /// Every AI club's running war-chest, £k, indexed by `ClubId`. Empty for saves that
     /// never seeded it (older saves, or a fresh game before genesis wiring).
@@ -260,7 +272,9 @@ pub struct SaveData {
     // ── Live promotion/relegation (v18+, A3.3) ────────────────────────────────
     /// PC's nation's current league membership: 3 leagues × 20 club ids,
     /// flattened in tier order. Empty = genesis-static (pre-18 saves).
+    /// Additional blocks of 60 IDs retain prior nations in tier order. Active nation first.
     pub pc_nation_membership: Vec<u32>,
+    pub pending_played_division: Option<Box<goat_core::state::PlayedDivision>>,
     // ── Career epoch (v19+) ───────────────────────────────────────────────────
     /// Real-world year the career started (wall-clock, captured by the outer
     /// layer at new-game). Pre-19 saves default to 2025.
@@ -380,6 +394,8 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_league_titles: state.pc_league_titles,
         pc_clubs_served: state.pc_clubs_served,
         pc_longest_club_tenure: state.pc_longest_club_tenure,
+        pc_current_club_tenure: state.pc_current_club_tenure,
+        pc_moved_this_window: state.pc_moved_this_window,
         pc_sporting_rep: state.pc_sporting_rep,
         pc_club_fan_rep: state.pc_club_fan_rep,
         pc_contract_seasons_left: state.pc_contract_seasons_left,
@@ -408,8 +424,13 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_season_transfer_requests: state.pc_season_transfer_requests,
         pc_career_caps: state.pc_career_caps,
         pc_season_caps: state.pc_season_caps,
+        national_window: state.national_window,
         pc_career_international_goals: state.pc_career_international_goals,
         pc_season_international_goals: state.pc_season_international_goals,
+        pc_season_world_cups_won: state.pc_season_world_cups_won,
+        pc_season_continental_championships_won: state.pc_season_continental_championships_won,
+        pc_career_world_cups_won: state.pc_career_world_cups_won,
+        pc_career_continental_championships_won: state.pc_career_continental_championships_won,
         club_budgets: state.club_budgets.clone(),
         academy_boosts: state.academy_boosts.clone(),
         manager_blob: encode_managers(&state.managers),
@@ -421,6 +442,7 @@ pub fn from_world_state(state: &WorldState, view: &PlayerView) -> SaveData {
         pc_season_clutch_index: state.pc_season_clutch_index,
         pc_career_clutch_index: state.pc_career_clutch_index,
         pc_nation_membership: state.pc_nation_membership.clone(),
+        pending_played_division: state.pending_played_division.clone(),
         career_base_year: state.career_base_year,
         pc_in_academy: state.pc_in_academy,
         pc_academy_matches: state.pc_academy_matches,
@@ -857,7 +879,7 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_routine = Routine {
         focus_attrs,
         intensity,
-    };
+    }.unique_focus();
     state.pc_club = club.name.clone();
     state.pc_nationality = nationality;
     state.pc_position = data.pc_position;
@@ -896,6 +918,8 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_league_titles = data.pc_league_titles;
     state.pc_clubs_served = data.pc_clubs_served;
     state.pc_longest_club_tenure = data.pc_longest_club_tenure;
+    state.pc_current_club_tenure = data.pc_current_club_tenure;
+    state.pc_moved_this_window = data.pc_moved_this_window;
     state.pc_sporting_rep = data.pc_sporting_rep;
     state.pc_club_fan_rep = data.pc_club_fan_rep;
     state.pc_contract_seasons_left = data.pc_contract_seasons_left;
@@ -927,8 +951,13 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_season_transfer_requests = data.pc_season_transfer_requests;
     state.pc_career_caps = data.pc_career_caps;
     state.pc_season_caps = data.pc_season_caps;
+    state.national_window = data.national_window;
     state.pc_career_international_goals = data.pc_career_international_goals;
     state.pc_season_international_goals = data.pc_season_international_goals;
+    state.pc_season_world_cups_won = data.pc_season_world_cups_won;
+    state.pc_season_continental_championships_won = data.pc_season_continental_championships_won;
+    state.pc_career_world_cups_won = data.pc_career_world_cups_won;
+    state.pc_career_continental_championships_won = data.pc_career_continental_championships_won;
     state.club_budgets = data.club_budgets.clone();
     state.academy_boosts = data.academy_boosts.clone();
     state.managers = decode_managers(&data.manager_blob);
@@ -940,6 +969,7 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_season_clutch_index = data.pc_season_clutch_index;
     state.pc_career_clutch_index = data.pc_career_clutch_index;
     state.pc_nation_membership = data.pc_nation_membership.clone();
+    state.pending_played_division = data.pending_played_division.clone();
     state.career_base_year = data.career_base_year;
     state.pc_in_academy = data.pc_in_academy;
     state.pc_academy_matches = data.pc_academy_matches;
@@ -1013,7 +1043,20 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
 pub fn to_bytes(d: &SaveData) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     v.extend_from_slice(MAGIC);
-    push_u32(&mut v, VERSION);
+    // Preserve the main layout and simulation trailer for unextended careers.
+    let honours = [
+        d.pc_season_world_cups_won,
+        d.pc_season_continental_championships_won,
+        d.pc_career_world_cups_won,
+        d.pc_career_continental_championships_won,
+    ];
+    let weekly = d.pending_played_division.is_some()
+        || honours != [0; 4]
+        || d.national_window.is_some()
+        || d.pc_clubs_served > 1
+        || d.pc_current_club_tenure != d.pc_longest_club_tenure
+        || d.pc_moved_this_window;
+    push_u32(&mut v, if weekly { VERSION } else { 32 });
     push_u64(&mut v, d.world_seed);
     push_str(&mut v, &d.pc_name);
     v.push(d.pc_position);
@@ -1254,6 +1297,30 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
         push_u32(&mut v, CREATION_SEED_TAG);
         push_u64(&mut v, seed);
     }
+    if weekly {
+        push_u32(&mut v, STINT_TAG);
+        push_u32(&mut v, d.pc_current_club_tenure);
+        push_u32(&mut v, u32::from(d.pc_moved_this_window));
+        push_u32(&mut v, HONOURS_TAG);
+        for count in honours {
+            push_u32(&mut v, count);
+        }
+        if let Some(r) = d.national_window {
+            push_u32(&mut v, 1 | (u32::from(r.called_up) << 1) | (u32::from(r.champion) << 2));
+            for n in [r.starts, r.goals, r.team_matches, r.team_goals] {
+                push_u32(&mut v, n);
+            }
+        } else {
+            push_u32(&mut v, 0);
+        }
+    }
+    if let Some(played) = &d.pending_played_division {
+        push_u32(&mut v, PLAYED_TAG);
+        v.push(played.division);
+        for &value in &played.table_raw {
+            push_u32(&mut v, value);
+        }
+    }
     push_u32(&mut v, SIM_VERSION);
     v
 }
@@ -1264,7 +1331,20 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
 /// This is the GUARDED entry point: it enforces the `SIM_VERSION` check. Use
 /// `from_bytes_layout_only` only for layout-migration tests / future migration tooling.
 pub fn from_bytes(b: &[u8]) -> Result<SaveData, SaveError> {
-    let (data, sim_version) = parse(b, true)?;
+    guarded_bytes(b, false)
+}
+
+/// Import the Unity weekly branch (v19–22), whose unversioned simulation
+/// shares the v19 prefix with main. Keep ordinary desktop loads guarded.
+pub fn load_from_file_mobile(path: impl AsRef<Path>) -> Result<SaveData, SaveError> {
+    guarded_bytes(&std::fs::read(path)?, true)
+}
+
+fn guarded_bytes(b: &[u8], allow_mobile: bool) -> Result<SaveData, SaveError> {
+    let (data, sim_version) = parse(b, true, allow_mobile)?;
+    let Some(sim_version) = sim_version else {
+        return Ok(data);
+    };
     if sim_version != SIM_VERSION
         && sim_version != 15
         && !((sim_version == 13 && data.competition_calendar.is_none())
@@ -1287,11 +1367,16 @@ pub fn from_bytes(b: &[u8]) -> Result<SaveData, SaveError> {
 /// v8–v19 tail-append migration logic stays exercised by its round-trip tests.
 /// Never wire this into a load path players can reach.
 pub fn from_bytes_layout_only(b: &[u8]) -> Result<SaveData, SaveError> {
-    Ok(parse(b, false)?.0)
+    Ok(parse(b, false, false)?.0)
 }
 
-/// Inner parser: returns the data plus the save's sim_version (0 for pre-v20 layouts).
-fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
+/// Main saves always return a simulation version (0 before v20).
+/// None is reserved for an explicitly requested legacy mobile import.
+fn parse(
+    b: &[u8],
+    strict_history: bool,
+    allow_mobile: bool,
+) -> Result<(SaveData, Option<u32>), SaveError> {
     if b.len() < 8 {
         return Err(SaveError::Corrupt("too short"));
     }
@@ -1496,7 +1581,17 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
     }
     // Career base year (v19+; default 2025 for older saves — the old hardcoded
     // BASE_CAREER_YEAR, so pre-v19 saves keep their displayed dates).
-    let career_base_year = read_u32(b, &mut cur).unwrap_or(2025);
+    let career_base_year = if allow_mobile && (19..=22).contains(&ver) {
+        read_u32(b, &mut cur)?
+    } else {
+        read_u32(b, &mut cur).unwrap_or(2025)
+    };
+    // Weekly v19 has no trailer. Weekly v20–22 put STINT immediately
+    // after the base year, where main stores SIM or its 0/1 academy flag.
+    let mobile = allow_mobile
+        && ((ver == 19 && cur == b.len())
+            || ((20..=22).contains(&ver)
+                && b.get(cur..cur + 4) == Some(&STINT_TAG.to_le_bytes())));
     let (
         pc_in_academy,
         pc_academy_matches,
@@ -1506,7 +1601,7 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
         pc_manager_favor,
         orbit_records,
         pc_injury_return_week,
-    ) = if ver >= 21 {
+    ) = if ver >= 21 && !mobile {
         // v21+ (merge): the local PA2 line's fields — gated explicitly so a ver==20
         // save's sim_version trailer is not consumed by these reads.
         // Academy arc (local Phase B)
@@ -1852,14 +1947,104 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
         } else {
             None
         };
-    // Sim-behaviour version (v20+). The field only EXISTS in v20+ layouts: for older
-    // layout tags the cursor isn't at the trailer, so we must not read there at all —
-    // a pre-20 save's sim_version is definitionally 0 (unknown/legacy semantics).
-    // The guard itself lives in `from_bytes` — this parser just surfaces the value.
-    let sim_version = if ver >= 20 {
-        read_u32(b, &mut cur).unwrap_or(0)
+    // Earlier multi-club saves lack the chain of moves. Preserve the previous
+    // record and begin counting the current stint from the next settlement.
+    let (pc_current_club_tenure, pc_moved_this_window) = if mobile && ver >= 20 || ver >= 33 {
+        if read_u32(b, &mut cur)? != STINT_TAG {
+            return Err(SaveError::Corrupt("missing club stint"));
+        }
+        let tenure = read_u32(b, &mut cur)?;
+        let moved = read_u32(b, &mut cur)?;
+        if moved > 1 || tenure > pc_longest_club_tenure {
+            return Err(SaveError::Corrupt("invalid club stint"));
+        }
+        (tenure, moved == 1)
+    } else if pc_clubs_served <= 1 {
+        (pc_longest_club_tenure, false)
     } else {
-        0
+        (0, false)
+    };
+
+    let mut honours = [0; 4];
+    let mut national_window = None;
+    if mobile && ver >= 21 || ver >= 33 {
+        if read_u32(b, &mut cur)? != HONOURS_TAG {
+            return Err(SaveError::Corrupt("missing national honours"));
+        }
+        for count in &mut honours {
+            *count = read_u32(b, &mut cur)?;
+        }
+        let flags = read_u32(b, &mut cur)?;
+        if flags != 0 {
+            let r = goat_core::state::NationalWindow {
+                called_up: flags & 2 != 0,
+                champion: flags & 4 != 0,
+                starts: read_u32(b, &mut cur)?,
+                goals: read_u32(b, &mut cur)?,
+                team_matches: read_u32(b, &mut cur)?,
+                team_goals: read_u32(b, &mut cur)?,
+            };
+            if flags & !7 != 0
+                || flags & 1 == 0
+                || r.starts > r.team_matches
+                || r.goals > r.team_goals
+                || (!r.called_up && r.starts > 0)
+                || (r.starts == 0 && r.goals > 0)
+            {
+                return Err(SaveError::Corrupt("invalid national window"));
+            }
+            national_window = Some(r);
+        }
+    }
+    let pending_played_division = if (mobile && ver == 22)
+        || (ver >= 33 && b.get(cur..cur + 4) == Some(&PLAYED_TAG.to_le_bytes()))
+    {
+        use goat_world::world::{CLUBS_PER_DIV, NUM_DIVISIONS, TIERS_PER_NATION};
+        if read_u32(b, &mut cur)? != PLAYED_TAG {
+            return Err(SaveError::Corrupt("missing played division"));
+        }
+        let division = read_u8(b, &mut cur)?;
+        let rounds = goat_world::fixtures::ROUNDS_PER_SEASON as u32;
+        if !pc_moved_this_window
+            || season_number == 0
+            || pc_seasons_played < season_number
+            || season_round != rounds
+            || division == pc_div_idx
+            || division as usize >= NUM_DIVISIONS
+            || pc_div_idx as usize >= NUM_DIVISIONS
+            || division as usize / TIERS_PER_NATION != pc_div_idx as usize / TIERS_PER_NATION
+        {
+            return Err(SaveError::Corrupt("invalid played division"));
+        }
+        let mut raw = [0; 100];
+        for (i, value) in raw.iter_mut().enumerate() {
+            *value = read_u32(b, &mut cur)?;
+            if (i < 3 * CLUBS_PER_DIV && *value > rounds) || *value > i32::MAX as u32 {
+                return Err(SaveError::Corrupt("invalid played standings"));
+            }
+        }
+        Some(Box::new(goat_core::state::PlayedDivision {
+            division,
+            table_raw: raw,
+        }))
+    } else {
+        None
+    };
+    // Only Unity imports can omit the simulation trailer, and only when
+    // the complete tagged weekly payload (or exact v19 body) was consumed.
+    let sim_version = if mobile {
+        if cur != b.len() {
+            return Err(SaveError::Corrupt("trailing season data"));
+        }
+        None
+    } else if ver >= 20 {
+        let version = read_u32(b, &mut cur).unwrap_or(0);
+        if ver >= 33 && cur != b.len() {
+            return Err(SaveError::Corrupt("trailing save data"));
+        }
+        Some(version)
+    } else {
+        Some(0)
     };
 
     Ok((
@@ -1910,6 +2095,8 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
             pc_league_titles,
             pc_clubs_served,
             pc_longest_club_tenure,
+            pc_current_club_tenure,
+            pc_moved_this_window,
             pc_sporting_rep,
             pc_club_fan_rep,
             pc_contract_seasons_left,
@@ -1940,6 +2127,11 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
             pc_season_caps,
             pc_career_international_goals,
             pc_season_international_goals,
+            national_window,
+            pc_season_world_cups_won: honours[0],
+            pc_season_continental_championships_won: honours[1],
+            pc_career_world_cups_won: honours[2],
+            pc_career_continental_championships_won: honours[3],
             club_budgets,
             academy_boosts,
             manager_blob,
@@ -1951,6 +2143,7 @@ fn parse(b: &[u8], strict_history: bool) -> Result<(SaveData, u32), SaveError> {
             pc_season_clutch_index,
             pc_career_clutch_index,
             pc_nation_membership,
+            pending_played_division,
             career_base_year,
             pc_in_academy,
             pc_academy_matches,

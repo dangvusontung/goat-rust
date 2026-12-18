@@ -3,6 +3,11 @@ mod central;
 mod contact;
 mod corner;
 mod loose;
+mod legacy_hypot;
+mod live_tap;
+mod math;
+mod moment;
+pub use math::with_legacy_hypot;
 mod referee;
 pub mod report;
 mod shot;
@@ -24,7 +29,7 @@ fn pt(x: f64, y: f64) -> Point {
     Point { x, y }
 }
 fn dist(a: Point, b: Point) -> f64 {
-    (a.x - b.x).hypot(a.y - b.y)
+    math::hypot(a.x - b.x, a.y - b.y)
 }
 fn round(x: f64) -> f64 {
     (x * 10000. + 0.5).floor() / 10000.
@@ -67,8 +72,8 @@ impl Player {
     fn predict_stride(self, time: f64) -> Point {
         let mut delta = pt(self.dx * time, self.dy * time);
         if let Some(acc) = self.acceleration {
-            let speed = self.dx.hypot(self.dy);
-            let change = acc.x.hypot(acc.y);
+            let speed = math::hypot(self.dx, self.dy);
+            let change = math::hypot(acc.x, acc.y);
             if change > 0.001 {
                 // Extrapolate the last acceleration briefly. Do not turn braking into a reversal.
                 let mut ramp = time.min(0.4);
@@ -79,7 +84,7 @@ impl Player {
                 let mut vx = self.dx + acc.x * ramp;
                 let mut vy = self.dy + acc.y * ramp;
                 let cap = self.v.max(speed).max(0.1);
-                let scale = cap / vx.hypot(vy).max(cap);
+                let scale = cap / math::hypot(vx, vy).max(cap);
                 vx *= scale;
                 vy *= scale;
                 delta = pt(
@@ -151,8 +156,12 @@ const FORM: [(f64, f64); 11] = [
 ];
 #[derive(Serialize)]
 pub struct Frame {
+    #[serde(rename = "tapState", skip_serializing_if = "Option::is_none")]
+    tap_state: Option<live_tap::TapState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clock: Option<[usize; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock240: Option<usize>,
     #[serde(rename = "dismissedMask", skip_serializing_if = "Option::is_none")]
     dismissed_mask: Option<u32>,
     xy: Vec<f32>,
@@ -170,6 +179,8 @@ pub struct Frame {
 }
 #[derive(Serialize)]
 pub struct Batch {
+    #[serde(rename = "tapAccepted", skip_serializing_if = "Option::is_none")]
+    pub tap_accepted: Option<bool>,
     #[serde(rename = "endTick", skip_serializing_if = "Option::is_none")]
     pub end_tick: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +198,11 @@ pub struct Batch {
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Match {
+    // Never add a serialized default to historical checkpoints: V2 hashes their JSON bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_tap: Option<live_tap::LiveTap>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    portable_math: bool,
     bounded: bool,
     bench: substitution::Bench,
     identities: [usize; 22],
@@ -203,9 +219,15 @@ pub struct Match {
     clock_scale: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     mobile_rules: bool,
+    // Absent in older checkpoint formats. Seeded highlights replay their
+    // original lead-in before switching to live kickoff rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kickoff_pass_from: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dead_spans: Vec<[usize; 2]>,
     lost_ticks: [usize; 2],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moment_spans: Vec<[usize; 3]>,
     advantage: Option<referee::Advantage>,
     offside_candidates: u32,
     press_assignment: [Option<usize>; 2],
@@ -264,6 +286,10 @@ pub struct Match {
     shots: [usize; 2],
     pos: [usize; 2],
     caption: String,
+    // A presentation edge for this tick only. Captions can outlive the
+    // kickoff by several seconds. Keep checkpoint bytes unchanged.
+    #[serde(skip)]
+    kickoff_frame: bool,
     events: Vec<Value>,
     pending: Option<Value>,
     drill: Option<bool>,
@@ -367,9 +393,11 @@ impl Match {
     }
 
     pub fn cursor_state(&self, tick: usize) -> Option<Value> {
+        let _math = math::enter(self.portable_math);
         self.bounded.then(|| {
             let mut frame=self.frame();
             frame.clock=Some(self.display_clock(tick));
+            frame.clock240=(!self.moment_spans.is_empty()).then(|| self.moment_clock(tick)[1]);
             json!({"endTick":tick,"finished":self.finished,"frames":[frame],"decision":self.pending,"terminal":self.terminal(),"restart":self.restart.map(|kind|(kind,self.team)),"restartState":self.award.filter(|_|self.restart.is_some()),"identities":self.identities})
         })
     }
@@ -896,10 +924,18 @@ impl Match {
     pub fn enable_mobile_rules(&mut self) {
         self.mobile_rules = true;
     }
+    /// Start new friendlies at tick zero. A saved scenario can opt in later.
+    pub fn enable_kickoff_pass(&mut self, from_tick: usize) {
+        self.kickoff_pass_from = Some(from_tick);
+    }
     pub fn dead_spans(&self) -> &[[usize; 2]] {
         &self.dead_spans
     }
     fn display_clock(&self, tick: usize) -> [usize; 2] {
+        if !self.moment_spans.is_empty() {
+            let [period, units] = self.moment_clock(tick);
+            return [period, units / 48];
+        }
         if self.mobile_rules {
             let second = !self.training && tick >= self.half_end();
             let base = if second { self.half_end() } else { 0 };
@@ -920,13 +956,13 @@ impl Match {
         }
     }
     fn half_end(&self) -> usize {
-        self.regulation_half() + self.lost_ticks[0]
+        self.regulation_half() + self.lost_ticks[0] + self.moment_extension(0)
     }
     fn end_tick(&self) -> usize {
         if self.drill.is_some() {
             35
         } else {
-            self.half_end() + self.regulation_half() + self.lost_ticks[1]
+            self.half_end() + self.regulation_half() + self.lost_ticks[1] + self.moment_extension(1)
         }
     }
 
@@ -999,6 +1035,7 @@ impl Match {
         self.b = self.p[i].p
     }
     fn kickoff(&mut self, t: usize) {
+        self.kickoff_frame = true;
         self.trap_line = None;
         if self.bounded && self.k > 0 && self.k != self.half_end() {
             self.record(0, t, None, None, Incident::KickOff);
@@ -1018,11 +1055,33 @@ impl Match {
             self.p[i].dy = 0.;
             self.p[i].acceleration = None;
         }
-        let i = self.preferred_taker(t, 9, pt(52.5, 34.));
-        self.p[i].p.x = 52.5;
+        let centre = pt(52.5, 34.);
+        let i = self.preferred_taker(t, 9, centre);
+        let pass_back = self.kickoff_pass_from.is_some_and(|start| self.k >= start);
+        if pass_back {
+            // The replacement taker may normally play on the wing.
+            self.p[i].p = centre;
+        } else {
+            self.p[i].p.x = centre.x;
+        }
         self.take(i);
         self.delay = 1;
-        self.note("Giao bóng", "")
+        self.note("Giao bóng", "");
+        if pass_back {
+            // Offer a short diagonal outlet in our own half. Release the ball
+            // at the centre spot, before the normal carrier AI can move it.
+            let keeper = self.goalkeeper(t);
+            let receiver = [7, 6, 5]
+                .into_iter()
+                .chain(1..11)
+                .map(|role| t * 11 + role)
+                .find(|&slot| slot != i && slot != keeper && self.active(slot))
+                .expect("minimum seven active players");
+            let side = if FORM[receiver % 11].1 < 34. { -4. } else { 4. };
+            let dest = pt(self.x(t, centre.x - 11.), centre.y + self.dir(t) * side);
+            self.p[receiver].p = dest;
+            self.kick(Some(receiver), dest, 13., false);
+        }
     }
     fn kick(&mut self, target: Option<usize>, mut dest: Point, speed: f64, through: bool) {
         self.touch(self.owner.unwrap(), TouchKind::Kick);
@@ -1058,7 +1117,7 @@ impl Match {
                 } as usize];
                 let aim = pt(dest.x - self.b.x, dest.y - self.b.y);
                 let facing = (self.head(i) as f64).to_radians();
-                let alignment = (aim.x * facing.cos() + aim.y * facing.sin()) / length.max(0.001);
+                let alignment = (aim.x * math::cos(facing) + aim.y * math::sin(facing)) / length.max(0.001);
                 let spread = (0.06 * length + 0.15)
                     * (1. - 0.55 * skill)
                     * (1. + 0.4 * a.fatigue + 0.3 * (1. - alignment) + 1. / pressure.max(0.8));
@@ -1170,7 +1229,7 @@ impl Match {
         let len = dist(focus, a.p).max(0.01);
         let dx = (focus.x - a.p.x) / len + a.dx / 4.;
         let dy = (focus.y - a.p.y) / len + a.dy / 4.;
-        dy.atan2(dx).to_degrees().round() as i16
+        math::atan2(dy, dx).to_degrees().round() as i16
     }
     // Four covering lanes slide together. Only the designated presser leaves the block.
     pub fn set_tactics(&mut self, team: usize, line_shift: f64, counter_outlet: bool) {
@@ -1234,17 +1293,17 @@ impl Match {
     fn assign_press(&mut self, team: usize, target: Point) -> usize {
         let slots = team * 11 + 1..team * 11 + 11;
         let keeper = self.goalkeeper(team);
+        let available = |i| self.active(i) && i != keeper && self.available_for_press(i);
         let best = slots
-            .filter(|&i| self.active(i) && i != keeper)
+            .filter(|&i| available(i))
             .min_by(|&a, &b| self.arrival(a, target).total_cmp(&self.arrival(b, target)))
             .unwrap();
         let chosen = self.press_assignment[team]
             .filter(|&old| {
-                self.active(old)
-                    && old != keeper
-                    && self.arrival(old, target) < self.arrival(best, target) + 0.3
+                available(old) && self.arrival(old, target) < self.arrival(best, target) + 0.3
             })
             .unwrap_or(best);
+        let chosen = self.live_presser(chosen, target);
         self.press_assignment[team] = Some(chosen);
         chosen
     }
@@ -1266,7 +1325,7 @@ impl Match {
             let d = self.dir(t);
             let progress = self.x(t, self.b.x);
             let (base, w) = FORM[r];
-            let wave = (self.k as f64 * 0.038 + a.phase).sin();
+            let wave = math::sin(self.k as f64 * 0.038 + a.phase);
             let mut dest = pt(
                 self.x(
                     t,
@@ -1275,7 +1334,7 @@ impl Match {
                 ),
                 34. + d * (w - 34.) * if attack { 0.95 } else { 0.73 }
                     + (self.b.y - 34.) * if attack { 0.12 } else { 0.31 }
-                    + 2. * (self.k as f64 * 0.03 + a.phase).cos(),
+                    + 2. * math::cos(self.k as f64 * 0.03 + a.phase),
             );
             if self.counter_outlet[t] && r == 10 && !attack {
                 dest.x = self.x(t, (progress + 20.).clamp(45., 88.));
@@ -1445,7 +1504,7 @@ impl Match {
                         }
                     }
                 }
-                let intensity = a.dx.hypot(a.dy) / a.v.max(1.);
+                let intensity = math::hypot(a.dx, a.dy) / a.v.max(1.);
                 let delta = if intensity > 0.82 {
                     0.00038 * (1. - 0.4 * a.skills[AttrId::Stamina as usize])
                 } else {
@@ -1527,8 +1586,8 @@ impl Match {
             let pressure = dist(self.b, self.p[self.nearest(base..base + 11, self.b)].p);
             let heading = (self.head(i) as f64).to_radians();
             let goal = self.goal();
-            let aligned = ((goal.x - self.b.x) * heading.cos()
-                + (goal.y - self.b.y) * heading.sin())
+            let aligned = ((goal.x - self.b.x) * math::cos(heading)
+                + (goal.y - self.b.y) * math::sin(heading))
                 / range.max(0.001);
             spread * (1. + 0.35 * p.fatigue + 0.15 * (1. - aligned) + 0.4 / pressure.max(0.8))
         } else {
@@ -1709,6 +1768,7 @@ impl Match {
         let before = self.owner.map(|i| self.p[i].p);
         if self.bounded && !self.wide {
             self.coordinate_cover(press);
+            self.track_live_press(press);
         }
         self.players(press);
         self.track_carry(before);
@@ -1747,7 +1807,7 @@ impl Match {
         {
             if self.drill.is_none() && self.stoppage_roll() < 0.09 {
                 let closing =
-                    (self.p[press].dx - self.p[i].dx).hypot(self.p[press].dy - self.p[i].dy);
+                    math::hypot(self.p[press].dx - self.p[i].dx, self.p[press].dy - self.p[i].dy);
                 if self.bounded {
                     self.officiate(&mut [(
                         self.sub_tick_ms,
@@ -1849,7 +1909,7 @@ impl Match {
     fn curved_pass(&mut self, target: usize, dest: Point, left: bool) {
         let dx = dest.x - self.b.x;
         let dy = dest.y - self.b.y;
-        let length = dx.hypot(dy).max(0.01);
+        let length = math::hypot(dx, dy).max(0.01);
         let skill = self.p[self.controlled].skills[AttrId::Curve as usize];
         let offset = (0.32 * length).min(12.) * (1. + 0.45 * skill) * if left { 1. } else { -1. };
         let control = pt(
@@ -1957,11 +2017,11 @@ impl Match {
                 let t = flight.progress;
                 let vx = 2. * ((1. - t) * (c.x - f.start.x) + t * (f.dest.x - c.x));
                 let vy = 2. * ((1. - t) * (c.y - f.start.y) + t * (f.dest.y - c.y));
-                let t = (t + travel / vx.hypot(vy).max(0.001)).min(1.);
+                let t = (t + travel / math::hypot(vx, vy).max(0.001)).min(1.);
                 flight.progress = t;
                 self.b = pt(
-                    (1. - t).powi(2) * f.start.x + 2. * (1. - t) * t * c.x + t * t * f.dest.x,
-                    (1. - t).powi(2) * f.start.y + 2. * (1. - t) * t * c.y + t * t * f.dest.y,
+                    ((1. - t) * (1. - t)) * f.start.x + 2. * (1. - t) * t * c.x + t * t * f.dest.x,
+                    ((1. - t) * (1. - t)) * f.start.y + 2. * (1. - t) * t * c.y + t * t * f.dest.y,
                 );
             } else {
                 self.b.x += (f.dest.x - self.b.x) * u;
@@ -2115,9 +2175,9 @@ impl Match {
         let distance = dist(origin, dest);
         let (radius, half_angle) = self.vision(i);
         let heading = (self.head(i) as f64).to_radians();
-        let forward = (dest.x - origin.x) * heading.cos() + (dest.y - origin.y) * heading.sin();
+        let forward = (dest.x - origin.x) * math::cos(heading) + (dest.y - origin.y) * math::sin(heading);
         distance <= 8.
-            || (distance <= radius && forward >= distance * half_angle.to_radians().cos())
+            || (distance <= radius && forward >= distance * math::cos(half_angle.to_radians()))
     }
     fn lead(&self, i: usize) -> Option<Point> {
         let a = self.p[i].p;
@@ -2149,7 +2209,7 @@ impl Match {
                     } else {
                         AttrId::ShortPassing
                     } as usize];
-                    let along_run = (runner.dx * d * dx + runner.dy * dy) / dx.hypot(dy);
+                    let along_run = (runner.dx * d * dx + runner.dy * dy) / math::hypot(dx, dy);
                     along_run * 0.8
                         - (1. - passing) * dist(self.b, b) * 0.12
                         - (1. - runner.skills[AttrId::BallControl as usize]) * (8. - space).max(0.)
@@ -2224,6 +2284,9 @@ impl Match {
                 .then(|| json!({"k":self.k,"kind":"move","options":["hold","runBeyond"]}));
         }
         let i = self.owner?;
+        if i != self.controlled && self.has_live_order() {
+            return None;
+        }
         if self.bounded && self.interactive && self.dismissed[self.controlled] {
             return None;
         }
@@ -2268,7 +2331,7 @@ impl Match {
         }
         if i == self.controlled {
             if self.delegated
-                || (!self.training && k % self.regulation_half() >= self.regulation_half() - 1)
+                || (!self.training && self.near_whistle(1))
                 || self.caption.ends_with("Giao bóng")
                 || self.carry.is_some_and(|c| k < c.until)
             {
@@ -2332,8 +2395,7 @@ impl Match {
         }
         if k < self.next
             || (!self.training
-                && k % self.regulation_half()
-                    >= self.regulation_half() - (50 / self.clock_scale()).max(1))
+                && self.near_whistle((50 / self.clock_scale()).max(1)))
             || i < 4
             || self.delay < 5
         {
@@ -2357,6 +2419,7 @@ impl Match {
     }
     /// Return legal actions at a pitch coordinate without advancing time.
     pub fn point_options(&self, x: f64, y: f64) -> Vec<Value> {
+        let _math = math::enter(self.portable_math);
         let mut out = vec![];
         let Some(d) = &self.pending else { return out };
         let b = pt(x, y);
@@ -2456,7 +2519,7 @@ impl Match {
             self.movement = None;
             self.duel_at = self.k + 15;
             self.defensive_prompt_at = self.k + 60;
-            let closing = (defender.dx - attacker.dx).hypot(defender.dy - attacker.dy);
+            let closing = math::hypot(defender.dx - attacker.dx, defender.dy - attacker.dy);
             // A high-speed slide through an opponent can endanger them even if the ball is reachable.
             if self.bounded && slide && gap <= 1.45 && closing > 9. {
                 let action = self.next_action + 1;
@@ -2739,20 +2802,48 @@ impl Match {
         (self.bounded || self.training) && !self.finished && self.pending.is_none()
     }
 
-    /// Advance autonomous play without allocating animation frames.
+    // Expose the first frame of the stoppage. Continuing must consume the
+    // countdown normally, without pausing again for this same restart.
+    fn opens_substitution_window(&self) -> bool {
+        self.bounded
+            && self.interactive
+            && !self.training
+            && !self.finished
+            && self.restart.is_some()
+            && self.pause == self.restart_pause_ticks()
+    }
+
+    /// Advance without allocating animation frames, using the live batch boundaries.
     pub fn headless_batch(&mut self, pick: Option<&Value>) -> Result<(usize, bool), &'static str> {
+        self.headless_batch_until(pick, None)
+    }
+
+    /// Older reports could record a substitution partway through a stoppage
+    /// when the old 50-frame boundary happened to land there.
+    pub fn headless_batch_until(
+        &mut self,
+        pick: Option<&Value>,
+        command_tick: Option<u64>,
+    ) -> Result<(usize, bool), &'static str> {
+        let _math = math::enter(self.portable_math);
         if !self.bounded {
             return Err("Version two required");
         }
         if let Some(pick) = pick {
             self.apply(pick)?;
         }
+        // A decision can itself cause a restart before the next tick consumes its first pause.
+        let decision_restart = pick.is_some() && self.opens_substitution_window();
         for _ in 0..50 {
             if self.finished || self.pending.is_some() {
                 break;
             }
+            let tick = self.k;
             self.simulate_tick();
             self.finish_tick(self.end_tick());
+            if decision_restart || self.opens_substitution_window() || command_tick == Some(tick as u64) {
+                break;
+            }
         }
         self.events.clear();
         let tick = if self.pending.is_some() {
@@ -2773,6 +2864,7 @@ impl Match {
     }
 
     pub fn headless_ticks(&mut self, limit: usize) -> Result<Vec<Value>, &'static str> {
+        let _math = math::enter(self.portable_math);
         if !self.bounded || self.interactive || self.training {
             return Err("Headless stepping requires an autonomous version-two match");
         }
@@ -2799,12 +2891,19 @@ impl Match {
         Ok(())
     }
 
+    /// Opt in before kickoff and before saving the initial checkpoint.
+    /// Unmarked V2 reports keep their original arithmetic and digest.
+    pub fn enable_portable_math(&mut self) {
+        self.portable_math = true;
+    }
+
     pub fn enable_version_two(&mut self) {
         self.bounded = true;
         self.identities = std::array::from_fn(|i| i);
     }
 
     fn simulate_tick(&mut self) {
+        self.kickoff_frame = false;
         if self.mobile_rules && self.pause > 0 && self.k > 0 {
             let half = usize::from(!self.training && self.k > self.half_end());
             self.lost_ticks[half] += 1;
@@ -2865,6 +2964,8 @@ impl Match {
                 self.resolve_kick(None);
                 self.close_carry();
                 if self.k > 0 {
+                    // A foul from the previous half cannot revoke the new kickoff.
+                    self.advantage = None;
                     self.record(0, 0, None, None, Incident::HalfTime);
                 }
                 self.record(0, usize::from(self.k > 0), None, None, Incident::KickOff);
@@ -2911,14 +3012,20 @@ impl Match {
         if let Some((team, start)) = self.control_interval {
             controlled[team] += self.k.saturating_sub(start);
         }
-        let possession = if self.bounded { controlled } else { self.pos };
+        let possession = if self.bounded {
+            self.possession_units(controlled)
+        } else {
+            self.pos
+        };
         Frame {
+            tap_state: self.tap_state(),
             dismissed_mask: self.bounded.then(|| {
                 self.dismissed
                     .iter()
                     .enumerate()
                     .fold(0, |mask, (i, absent)| mask | (u32::from(*absent) << i))
             }),
+            clock240: (!self.moment_spans.is_empty()).then(|| self.moment_clock(self.k)[1]),
             clock: (self.bounded || self.clock_scale.is_some() || self.mobile_rules)
                 .then(|| self.display_clock(self.k)),
             height: self
@@ -2948,9 +3055,8 @@ impl Match {
             } else {
                 0
             },
-            reset: self.pause == self.restart_pause_ticks() && self.restart.is_some()
-                || (!self.training && self.k == self.half_end())
-                || self.caption.ends_with("Giao bóng"),
+            reset: self.kickoff_frame
+                || (self.pause == self.restart_pause_ticks() && self.restart.is_some()),
         }
     }
 
@@ -2984,6 +3090,16 @@ impl Match {
         pick: Option<&Value>,
         limit: usize,
     ) -> Result<Batch, &'static str> {
+        self.advance_batch(pick, limit, false)
+    }
+
+    fn advance_batch(
+        &mut self,
+        pick: Option<&Value>,
+        limit: usize,
+        live: bool,
+    ) -> Result<Batch, &'static str> {
+        let _math = math::enter(self.portable_math);
         if limit == 0 {
             return Err("Empty batch limit");
         }
@@ -2991,6 +3107,8 @@ impl Match {
             self.apply(pick)?
         }
 
+        // A decision can itself cause a restart before the next tick consumes its first pause.
+        let decision_restart = pick.is_some() && self.opens_substitution_window();
         // Fixed demo roster in shirt order, (height cm, mass kg).
         let bodies = (self.k == 0).then_some([
             (190, 86),
@@ -3018,7 +3136,9 @@ impl Match {
         ]);
         let mut frames = vec![];
         while !self.finished
-            && frames.len() < limit
+            // Unity eases from the goal frame to the exact restart positions.
+            // Include placement in that batch, never a subsequent live tick.
+            && (frames.len() < limit || (live && self.pause > 0 && self.restart.is_none()))
             && self.pending.is_none()
             && (if self.training {
                 frames.len() < 300
@@ -3027,10 +3147,17 @@ impl Match {
             })
         {
             self.simulate_tick();
+            if live {
+                self.finish_live_order();
+            }
             frames.push(self.frame());
             self.finish_tick(self.end_tick());
+            if decision_restart || self.opens_substitution_window() {
+                break;
+            }
         }
         Ok(Batch {
+            tap_accepted: None,
             end_tick: self.bounded.then(|| {
                 if self.pending.is_some() {
                     self.k
@@ -3855,6 +3982,96 @@ mod transition_tests {
 #[cfg(test)]
 mod mobile_regressions {
     use super::*;
+
+    #[test]
+    fn kickoff_is_a_ground_pass_into_own_half_before_carrier_ai_moves() {
+        for (tick, team, restart) in [(0, 0, false), (450, 1, false), (80, 1, true), (600, 0, true)] {
+            let mut game = Match::new(1, true, None);
+            game.enable_version_two();
+            game.enable_mobile_rules();
+            game.enable_short_clock();
+            game.enable_kickoff_pass(0);
+            game.k = tick;
+            if restart {
+                game.team = 1 - team;
+                game.pause = 1;
+            }
+            let kickoff = game.advance_limit(None, 1).unwrap();
+            assert!(kickoff.frames[0].reset);
+            assert_eq!(kickoff.frames[0].xy[44..], [52.5, 34.]);
+            assert!(kickoff.decision.is_none());
+            let f = game.flight.unwrap();
+            let receiver = team * 11 + 7;
+            assert_eq!((f.from, f.target), (team * 11 + 9, Some(receiver)));
+            assert!(!f.lofted && !f.through);
+            assert!(game.x(team, f.dest.x) < 52.5);
+            let pass = game.records.last().unwrap();
+            assert_eq!(pass.incident, Incident::PassPlayed);
+            assert_eq!(pass.position, [52.5, 34.]);
+            let action = pass.action;
+
+            // A checkpoint immediately after placement must resume in flight.
+            let mut resumed: Match = serde_json::from_value(serde_json::to_value(&game).unwrap()).unwrap();
+            let mut previous = 52.5;
+            for _ in 0..7 {
+                let live = resumed.advance_limit(None, 1).unwrap();
+                let next = resumed.x(team, live.frames[0].xy[44] as f64);
+                assert!(next < previous && !live.frames[0].reset);
+                previous = next;
+                if resumed.owner.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(resumed.owner, Some(receiver));
+            assert!(resumed.records.iter().any(|e| e.action == action
+                && e.incident == Incident::PassCompleted && e.controller == Some(receiver)));
+        }
+    }
+
+    #[test]
+    fn kickoff_replaces_dismissed_taker_and_midfielders() {
+        let mut game = Match::new(2, true, None);
+        game.enable_version_two();
+        game.enable_kickoff_pass(0);
+        for i in [9, 7, 6] {
+            game.dismissed[i] = true;
+        }
+        game.kickoff(0);
+        let f = game.flight.unwrap();
+        let target = f.target.unwrap();
+        assert!(game.active(f.from) && game.active(target));
+        assert_ne!(f.from, target);
+        assert_ne!(target, game.goalkeeper(0));
+        assert_eq!((f.start.x, f.start.y), (52.5, 34.));
+        assert!(f.dest.x < f.start.x);
+    }
+
+    #[test]
+    fn kickoff_reset_only_marks_the_placement_tick() {
+        for bounded in [false, true] {
+            let mut game = Match::new(1, false, None);
+            if bounded {
+                game.enable_version_two();
+            }
+            game.enable_mobile_rules();
+            game.enable_short_clock();
+            let initial = game.advance_limit(None, 2).unwrap();
+            assert!(initial.frames[0].reset);
+            assert!(!initial.frames[1].reset);
+
+            // Keep the kickoff and its follow-up in separate batches. The
+            // caption survives the placement, but play must interpolate again.
+            game.pause = game.goal_pause_ticks();
+            let pause = game.advance_limit(None, game.pause).unwrap();
+            let kickoff = pause.frames.last().unwrap();
+            assert!(kickoff.reset);
+            assert!(kickoff.caption.ends_with("Giao bóng"));
+            let live = game.advance_limit(None, 2).unwrap();
+            assert_eq!(live.frames[0].caption, kickoff.caption);
+            assert!(live.frames.iter().all(|f| !f.reset));
+            assert_ne!(live.frames[0].xy, kickoff.xy);
+        }
+    }
 
     #[test]
     fn clock_freezes_across_a_dead_ball_at_the_half_boundary() {

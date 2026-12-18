@@ -37,7 +37,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.9.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -423067064;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1054611989;
 
 // Section: executor
 
@@ -248,6 +248,43 @@ fn wire__crate__api__apply_season_end_impl(
         },
     )
 }
+fn wire__crate__api__choose_once_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "choose_once",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_beat_ticket = <u64>::sse_decode(&mut deserializer);
+            let api_choice_idx = <u8>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Result::<_, ()>::Ok(crate::api::choose_once(
+                        api_beat_ticket,
+                        api_choice_idx,
+                    ))?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__get_attributes_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -402,6 +439,38 @@ fn wire__crate__api__get_legacy_impl(
             move |context| {
                 transform_result_sse::<_, ()>((move || {
                     let output_ok = Result::<_, ()>::Ok(crate::api::get_legacy())?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__get_national_team_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "get_national_team",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Result::<_, ()>::Ok(crate::api::get_national_team())?;
                     Ok(output_ok)
                 })())
             }
@@ -1149,6 +1218,40 @@ fn wire__crate__api__play_round_impl(
         },
     )
 }
+fn wire__crate__api__play_round_once_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "play_round_once",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_round_ticket = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok =
+                        Result::<_, ()>::Ok(crate::api::play_round_once(api_round_ticket))?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__respond_to_media_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1480,6 +1583,40 @@ fn wire__crate__api__start_interactive_match_impl(
         },
     )
 }
+fn wire__crate__api__start_match_once_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "start_match_once",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_round_ticket = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok =
+                        Result::<_, ()>::Ok(crate::api::start_match_once(api_round_ticket))?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__start_next_season_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1598,6 +1735,7 @@ impl SseDecode for String {
 impl SseDecode for crate::api::ActiveBeatDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_beatTicket = <u64>::sse_decode(deserializer);
         let mut var_pitchZone = <Option<u8>>::sse_decode(deserializer);
         let mut var_situation = <String>::sse_decode(deserializer);
         let mut var_beatId = <u32>::sse_decode(deserializer);
@@ -1612,6 +1750,7 @@ impl SseDecode for crate::api::ActiveBeatDto {
         let mut var_totalBeats = <u32>::sse_decode(deserializer);
         let mut var_oppName = <String>::sse_decode(deserializer);
         return crate::api::ActiveBeatDto {
+            beat_ticket: var_beatTicket,
             pitch_zone: var_pitchZone,
             situation: var_situation,
             beat_id: var_beatId,
@@ -1791,6 +1930,7 @@ impl SseDecode for crate::api::FlashpointDto {
 impl SseDecode for crate::api::GoatGameState {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_roundTicket = <u64>::sse_decode(deserializer);
         let mut var_playerName = <String>::sse_decode(deserializer);
         let mut var_ageYears = <u32>::sse_decode(deserializer);
         let mut var_ageWeeksInYear = <u32>::sse_decode(deserializer);
@@ -1845,6 +1985,7 @@ impl SseDecode for crate::api::GoatGameState {
         let mut var_epochDay = <u32>::sse_decode(deserializer);
         let mut var_lastFlashpoints = <Vec<crate::api::FlashpointDto>>::sse_decode(deserializer);
         return crate::api::GoatGameState {
+            round_ticket: var_roundTicket,
             player_name: var_playerName,
             age_years: var_ageYears,
             age_weeks_in_year: var_ageWeeksInYear,
@@ -2218,6 +2359,42 @@ impl SseDecode for crate::api::MatchResultDto {
     }
 }
 
+impl SseDecode for crate::api::NationalTeamDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_nationality = <String>::sse_decode(deserializer);
+        let mut var_competition = <String>::sse_decode(deserializer);
+        let mut var_status = <String>::sse_decode(deserializer);
+        let mut var_week = <u32>::sse_decode(deserializer);
+        let mut var_calledUp = <bool>::sse_decode(deserializer);
+        let mut var_starts = <u32>::sse_decode(deserializer);
+        let mut var_goals = <u32>::sse_decode(deserializer);
+        let mut var_teamMatches = <u32>::sse_decode(deserializer);
+        let mut var_teamGoals = <u32>::sse_decode(deserializer);
+        let mut var_champion = <bool>::sse_decode(deserializer);
+        let mut var_caps = <u32>::sse_decode(deserializer);
+        let mut var_internationalGoals = <u32>::sse_decode(deserializer);
+        let mut var_worldCups = <u32>::sse_decode(deserializer);
+        let mut var_continentalTitles = <u32>::sse_decode(deserializer);
+        return crate::api::NationalTeamDto {
+            nationality: var_nationality,
+            competition: var_competition,
+            status: var_status,
+            week: var_week,
+            called_up: var_calledUp,
+            starts: var_starts,
+            goals: var_goals,
+            team_matches: var_teamMatches,
+            team_goals: var_teamGoals,
+            champion: var_champion,
+            caps: var_caps,
+            international_goals: var_internationalGoals,
+            world_cups: var_worldCups,
+            continental_titles: var_continentalTitles,
+        };
+    }
+}
+
 impl SseDecode for Option<String> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2267,6 +2444,30 @@ impl SseDecode for Option<crate::api::MatchResultDto> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<crate::api::MatchResultDto>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::NationalTeamDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::NationalTeamDto>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<(crate::api::GoatGameState, crate::api::MatchResultDto)> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(
+                <(crate::api::GoatGameState, crate::api::MatchResultDto)>::sse_decode(deserializer),
+            );
         } else {
             return None;
         }
@@ -2535,44 +2736,48 @@ fn pde_ffi_dispatcher_primary_impl(
         4 => wire__crate__api__agitate_for_transfer_impl(port, ptr, rust_vec_len, data_len),
         5 => wire__crate__api__apply_life_event_impl(port, ptr, rust_vec_len, data_len),
         6 => wire__crate__api__apply_season_end_impl(port, ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__get_attributes_impl(port, ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__get_families_impl(port, ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__get_final_verdict_impl(port, ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__get_full_season_fixtures_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__get_legacy_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__get_pantheon_canon_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__get_peers_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__get_rival_verdict_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__get_roles_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__get_season_awards_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__get_state_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__get_table_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__get_transfer_offers_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__get_world_fingerprint_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__get_world_standings_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__has_active_game_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__invest_in_business_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__list_clubs_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__list_nationalities_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__list_roles_for_creation_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__load_beat_library_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__load_game_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__make_beat_choice_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__new_game_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__new_game_with_nationality_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__pitch_request_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__play_round_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__respond_to_media_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__retire_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__save_game_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__set_dev_investment_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__set_marketability_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__set_routine_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__settle_season_economy_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__should_retire_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__sign_sponsor_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__start_interactive_match_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__start_next_season_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__choose_once_impl(port, ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__get_attributes_impl(port, ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__get_families_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__get_final_verdict_impl(port, ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__get_full_season_fixtures_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__get_legacy_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__get_national_team_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__get_pantheon_canon_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__get_peers_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__get_rival_verdict_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__get_roles_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__get_season_awards_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__get_state_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__get_table_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__get_transfer_offers_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__get_world_fingerprint_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__get_world_standings_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__has_active_game_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__invest_in_business_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__list_clubs_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__list_nationalities_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__list_roles_for_creation_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__load_beat_library_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__load_game_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__make_beat_choice_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__new_game_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__new_game_with_nationality_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__pitch_request_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__play_round_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__play_round_once_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__respond_to_media_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__retire_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__save_game_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__set_dev_investment_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__set_marketability_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__set_routine_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__settle_season_economy_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__should_retire_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__sign_sponsor_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__start_interactive_match_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__start_match_once_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__start_next_season_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2585,8 +2790,8 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        45 => wire__crate__api__trial_contract_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__trial_match_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__trial_contract_impl(ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__trial_match_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2597,6 +2802,7 @@ fn pde_ffi_dispatcher_sync_impl(
 impl flutter_rust_bridge::IntoDart for crate::api::ActiveBeatDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
+            self.beat_ticket.into_into_dart().into_dart(),
             self.pitch_zone.into_into_dart().into_dart(),
             self.situation.into_into_dart().into_dart(),
             self.beat_id.into_into_dart().into_dart(),
@@ -2782,6 +2988,7 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::FlashpointDto> for crate::api
 impl flutter_rust_bridge::IntoDart for crate::api::GoatGameState {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
+            self.round_ticket.into_into_dart().into_dart(),
             self.player_name.into_into_dart().into_dart(),
             self.age_years.into_into_dart().into_dart(),
             self.age_weeks_in_year.into_into_dart().into_dart(),
@@ -2921,6 +3128,36 @@ impl flutter_rust_bridge::IntoDart for crate::api::MatchResultDto {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::MatchResultDto {}
 impl flutter_rust_bridge::IntoIntoDart<crate::api::MatchResultDto> for crate::api::MatchResultDto {
     fn into_into_dart(self) -> crate::api::MatchResultDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::NationalTeamDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.nationality.into_into_dart().into_dart(),
+            self.competition.into_into_dart().into_dart(),
+            self.status.into_into_dart().into_dart(),
+            self.week.into_into_dart().into_dart(),
+            self.called_up.into_into_dart().into_dart(),
+            self.starts.into_into_dart().into_dart(),
+            self.goals.into_into_dart().into_dart(),
+            self.team_matches.into_into_dart().into_dart(),
+            self.team_goals.into_into_dart().into_dart(),
+            self.champion.into_into_dart().into_dart(),
+            self.caps.into_into_dart().into_dart(),
+            self.international_goals.into_into_dart().into_dart(),
+            self.world_cups.into_into_dart().into_dart(),
+            self.continental_titles.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::NationalTeamDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::NationalTeamDto>
+    for crate::api::NationalTeamDto
+{
+    fn into_into_dart(self) -> crate::api::NationalTeamDto {
         self
     }
 }
@@ -3142,6 +3379,7 @@ impl SseEncode for String {
 impl SseEncode for crate::api::ActiveBeatDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.beat_ticket, serializer);
         <Option<u8>>::sse_encode(self.pitch_zone, serializer);
         <String>::sse_encode(self.situation, serializer);
         <u32>::sse_encode(self.beat_id, serializer);
@@ -3260,6 +3498,7 @@ impl SseEncode for crate::api::FlashpointDto {
 impl SseEncode for crate::api::GoatGameState {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.round_ticket, serializer);
         <String>::sse_encode(self.player_name, serializer);
         <u32>::sse_encode(self.age_years, serializer);
         <u32>::sse_encode(self.age_weeks_in_year, serializer);
@@ -3565,6 +3804,26 @@ impl SseEncode for crate::api::MatchResultDto {
     }
 }
 
+impl SseEncode for crate::api::NationalTeamDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.nationality, serializer);
+        <String>::sse_encode(self.competition, serializer);
+        <String>::sse_encode(self.status, serializer);
+        <u32>::sse_encode(self.week, serializer);
+        <bool>::sse_encode(self.called_up, serializer);
+        <u32>::sse_encode(self.starts, serializer);
+        <u32>::sse_encode(self.goals, serializer);
+        <u32>::sse_encode(self.team_matches, serializer);
+        <u32>::sse_encode(self.team_goals, serializer);
+        <bool>::sse_encode(self.champion, serializer);
+        <u32>::sse_encode(self.caps, serializer);
+        <u32>::sse_encode(self.international_goals, serializer);
+        <u32>::sse_encode(self.world_cups, serializer);
+        <u32>::sse_encode(self.continental_titles, serializer);
+    }
+}
+
 impl SseEncode for Option<String> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3611,6 +3870,28 @@ impl SseEncode for Option<crate::api::MatchResultDto> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::MatchResultDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::NationalTeamDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::NationalTeamDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<(crate::api::GoatGameState, crate::api::MatchResultDto)> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <(crate::api::GoatGameState, crate::api::MatchResultDto)>::sse_encode(
+                value, serializer,
+            );
         }
     }
 }

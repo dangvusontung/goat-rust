@@ -33,6 +33,7 @@ pub mod tactical_identity;
 pub mod team;
 pub mod tuning;
 pub mod week;
+pub mod weekly_discipline;
 
 pub use goat_calendar::chronology;
 

@@ -1961,3 +1961,22 @@ fn sim14_dated_layout29_migrates_without_enabling_dated_market() {
     assert_eq!(loaded.competition_calendar, state.competition_calendar);
     assert!(!loaded.competition_calendar.unwrap().market_enabled);
 }
+
+#[test]
+fn replacing_slot_preserves_previous_open_snapshot() {
+    use std::io::Read;
+    let mut state = setup_state();
+    let view = state.players.snapshot(state.pc_player_id.unwrap());
+    let path = std::env::temp_dir().join(format!("goat-snapshot-{}", std::process::id()));
+    state.pc_epoch_day = 12;
+    save_to_file(&from_world_state(&state, &view), &path).unwrap();
+    let mut reader = std::fs::File::open(&path).unwrap();
+    state.pc_epoch_day = 13;
+    save_to_file(&from_world_state(&state, &view), &path).unwrap();
+    let mut old = Vec::new();
+    reader.read_to_end(&mut old).unwrap();
+    let new = load_from_file(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(new.pc_epoch_day, 13);
+    assert_eq!(goat_save::save::from_bytes(&old).unwrap().pc_epoch_day, 12);
+}

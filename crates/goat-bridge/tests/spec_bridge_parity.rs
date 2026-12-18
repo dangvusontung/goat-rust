@@ -38,6 +38,29 @@ const CLUB_ID: u32 = 0;
 const POS_FWD: u8 = 0;
 const LIFESTYLE_PRO: u8 = 0;
 
+/// Match commands only become available after seven training weeks.
+fn reach_opener() -> api::GoatGameState {
+    let mut s = api::get_state().unwrap();
+    assert_eq!(s.calendar_week, 0);
+    assert!(s.week_fixtures.is_empty());
+    assert!(api::start_match_once(s.round_ticket).is_none());
+    assert!(api::play_round_once(s.round_ticket).is_none());
+    for week in 1..=goat_world::calendar::PRE_SEASON_WEEKS {
+        s = api::advance_week();
+        assert_eq!(s.calendar_week, week as u32);
+        assert_eq!(s.season_round, 0);
+    }
+    assert!(!s.week_training_done);
+    s
+}
+
+/// A ticket identifies a single live cursor, never a deterministic save field.
+fn assert_same_snapshot(mut a: api::GoatGameState, b: api::GoatGameState) {
+    assert_ne!(a.round_ticket, b.round_ticket);
+    a.round_ticket = b.round_ticket;
+    assert_eq!(a, b);
+}
+
 /// Scripted run: new game, set a routine, then train + play `n` rounds.
 fn script_rounds(seed: u64, n: u32) -> (api::GoatGameState, Vec<api::MatchResultDto>) {
     api::new_game(
@@ -48,7 +71,8 @@ fn script_rounds(seed: u64, n: u32) -> (api::GoatGameState, Vec<api::MatchResult
         LIFESTYLE_PRO,
         None,
     );
-    let mut snap = api::set_routine(vec![0, 1, 2], 1);
+    api::set_routine(vec![0, 1, 2], 1);
+    let mut snap = reach_opener();
     let mut results = Vec::new();
     for _ in 0..n {
         api::advance_week();
@@ -136,10 +160,7 @@ fn same_seed_same_script_is_deterministic() {
     let (snap_a, results_a) = script_rounds(SEED, 10);
     let (snap_b, results_b) = script_rounds(SEED, 10);
 
-    assert_eq!(
-        snap_a, snap_b,
-        "same seed + same script must give identical snapshots"
-    );
+    assert_same_snapshot(snap_a, snap_b);
     assert_eq!(
         results_a, results_b,
         "same seed + same script must give identical match results"
@@ -259,8 +280,11 @@ fn direct_advance_week(state: WorldState) -> WorldState {
     let pc_id = state.pc_player_id.unwrap_or(0);
     let view = state.players.snapshot(pc_id);
     let seed = (view.age_weeks as u64).wrapping_mul(6364136223846793005);
-    let mut state = reduce(state, Intent::AdvanceWeek, &mut GoatRng::new(seed));
-    state.pc_week_training_done = true;
+    let preseason = goat_world::calendar::in_pre_season(&state);
+    let mut state = reduce(state, Intent::AdvanceWeeks { n: 1 }, &mut GoatRng::new(seed));
+    if preseason {
+        state.pc_week_training_done = false;
+    }
     state
 }
 
@@ -415,16 +439,9 @@ fn bridge_phase10_actions_match_direct_reduce() {
     );
     assert_bridge_matches_direct(&snap, &direct, "sign_sponsor");
 
-    // Economy: settle a season bonus, then invest part of it into the business.
+    // A season bonus cannot be collected before completing the schedule.
     let snap = api::settle_season_economy(1_000);
-    direct = reduce(
-        direct,
-        Intent::SettleSeasonEconomy {
-            season_bonus: 1_000,
-        },
-        &mut GoatRng::new(0),
-    );
-    assert_bridge_matches_direct(&snap, &direct, "settle_season_economy");
+    assert_bridge_matches_direct(&snap, &direct, "premature settlement");
 
     let snap = api::invest_in_business(400);
     direct = reduce(
@@ -471,7 +488,7 @@ fn full_season_and_season_end_flow() {
     );
     api::set_routine(vec![0, 1, 2], 1);
 
-    let mut snap = api::get_state().expect("state after new_game");
+    let mut snap = reach_opener();
     let rounds = snap.rounds_per_season;
     for round in 0..rounds {
         api::advance_week();
@@ -529,6 +546,17 @@ fn full_season_and_season_end_flow() {
     assert!(!legacy.axes.is_empty(), "legacy axes should be populated");
 }
 
+#[test]
+fn completed_season_can_collect_the_bonus_once() {
+    let _g = serial();
+    let (before, _) = script_rounds(SEED, ROUNDS_PER_SEASON as u32);
+    let after = api::settle_season_economy(1_000);
+    assert_eq!(after.career_seasons, before.career_seasons + 1);
+    assert!(after.savings > before.savings);
+    assert_eq!(api::settle_season_economy(2_000), after);
+    assert_eq!(api::apply_season_end(), after);
+}
+
 // ── 5. Save / load round-trip ────────────────────────────────────────────────
 
 #[test]
@@ -549,11 +577,8 @@ fn save_load_roundtrip_preserves_snapshot() {
     let loaded = api::load_game(path.clone()).expect("load_game should succeed");
     let _ = std::fs::remove_file(&path);
 
-    // The loaded snapshot must equal the snapshot taken at save time.
-    assert_eq!(
-        loaded, snap_at_save,
-        "load must restore the exact saved state"
-    );
+    assert!(api::play_round_once(snap_at_save.round_ticket).is_none());
+    assert_same_snapshot(loaded, snap_at_save);
 }
 
 // ── 6. Interactive match flow ────────────────────────────────────────────────
@@ -569,6 +594,7 @@ fn interactive_match_completes_and_advances_round() {
         LIFESTYLE_PRO,
         None,
     );
+    reach_opener();
     api::advance_week();
 
     let round_before = api::get_state().unwrap().season_round;
@@ -616,6 +642,36 @@ fn interactive_match_completes_and_advances_round() {
     );
 }
 
+#[test]
+fn guarded_match_uses_each_choice_once_and_retires_the_round_ticket() {
+    let _g = serial();
+    api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO, None);
+    let opener = reach_opener();
+    let mut beat = api::start_match_once(opener.round_ticket).expect("opener");
+    for _ in 0..200 {
+        assert!(beat.pitch_zone.is_some());
+        let ticket = beat.beat_ticket;
+        assert_ne!(ticket, 0);
+        assert!(api::play_round_once(opener.round_ticket).is_none());
+        assert!(api::make_beat_choice(0).is_none());
+        assert!(api::choose_once(ticket, u8::MAX).is_none());
+        let outcome = api::choose_once(ticket, 0).expect("valid choice");
+        assert!(api::choose_once(ticket, 0).is_none());
+        if outcome.is_complete {
+            let snapshot = outcome.game_state.unwrap();
+            assert_eq!(snapshot.season_round, 1);
+            assert_ne!(snapshot.round_ticket, opener.round_ticket);
+            assert!(api::start_match_once(opener.round_ticket).is_none());
+            assert!(api::play_round_once(opener.round_ticket).is_none());
+            assert_eq!(api::get_state().unwrap(), snapshot);
+            return;
+        }
+        beat = outcome.next_beat.unwrap();
+        assert_ne!(beat.beat_ticket, ticket);
+    }
+    panic!("guarded interactive match failed to terminate");
+}
+
 // ── 7. Calendar follows played rounds ────────────────────────────────────────
 
 /// The calendar week is derived from the next unplayed round (same rule the
@@ -633,6 +689,8 @@ fn calendar_shifts_with_played_rounds() {
         LIFESTYLE_PRO,
         None,
     );
+    assert_eq!(s.calendar_week, 0);
+    let s = reach_opener();
     assert_eq!(s.calendar_week, 7);
     assert_eq!(s.week_fixtures.len(), 1, "week 7 is a single-fixture week");
 
@@ -665,7 +723,7 @@ fn calendar_shifts_with_played_rounds() {
 fn double_fixture_week_ticks_once() {
     let _g = serial();
 
-    // Untrained path: rounds 0..3 span calendar weeks 0–1 (week 1 has two
+    // Untrained path: rounds 0..3 span calendar weeks 7–8 (week 8 has two
     // fixtures). Exactly 2 weeks may elapse.
     api::new_game(
         NAME.to_string(),
@@ -675,11 +733,12 @@ fn double_fixture_week_ticks_once() {
         LIFESTYLE_PRO,
         None,
     );
-    let (s, _) = api::play_round(false); // round 0 → week 0 elapses
-    assert_eq!((s.age_years, s.age_weeks_in_year), (16, 1));
+    reach_opener();
+    let (s, _) = api::play_round(false); // round 0 → week 7 elapses
+    assert_eq!((s.age_years, s.age_weeks_in_year), (16, 8));
     assert!(!s.week_training_done);
-    let (s, _) = api::play_round(false); // round 1 → week 1 elapses (1st fixture)
-    assert_eq!((s.age_years, s.age_weeks_in_year), (16, 2));
+    let (s, _) = api::play_round(false); // round 1 → week 8 elapses (1st fixture)
+    assert_eq!((s.age_years, s.age_weeks_in_year), (16, 9));
     assert!(
         s.week_training_done,
         "between a double week's fixtures the week is already ticked"
@@ -687,7 +746,7 @@ fn double_fixture_week_ticks_once() {
     let (s, _) = api::play_round(false); // round 2 → same week: NO time passes
     assert_eq!(
         (s.age_years, s.age_weeks_in_year),
-        (16, 2),
+        (16, 9),
         "second fixture of the same week must not age the player"
     );
     assert!(!s.week_training_done, "a fresh week opens after the pair");
@@ -702,19 +761,20 @@ fn double_fixture_week_ticks_once() {
         None,
     );
     api::set_routine(vec![0, 1, 2], 1);
-    api::advance_week(); // week 0 training
+    reach_opener();
+    api::advance_week(); // week 7 training
     api::play_round(false); // round 0
-    let t1 = api::advance_week(); // week 1 training
-    assert_eq!((t1.age_years, t1.age_weeks_in_year), (16, 2));
+    let t1 = api::advance_week(); // week 8 training
+    assert_eq!((t1.age_years, t1.age_weeks_in_year), (16, 9));
     api::play_round(false); // round 1 (1st fixture of week 1)
     let t2 = api::advance_week(); // must be a no-op — already trained this week
     assert_eq!(
         (t2.age_years, t2.age_weeks_in_year),
-        (16, 2),
+        (16, 9),
         "second training in a double week must be a no-op"
     );
     let (s, _) = api::play_round(false); // round 2
-    assert_eq!((s.age_years, s.age_weeks_in_year), (16, 2));
+    assert_eq!((s.age_years, s.age_weeks_in_year), (16, 9));
 }
 
 // ── 8. All 8 positions wire through creation ─────────────────────────────────
@@ -764,7 +824,7 @@ fn each_position_seeds_matching_family() {
 #[test]
 fn advance_weeks_caps_to_one_week_while_match_is_pending() {
     let _g = serial();
-    let s0 = api::new_game(
+    api::new_game(
         NAME.to_string(),
         POS_FWD,
         CLUB_ID,
@@ -772,10 +832,11 @@ fn advance_weeks_caps_to_one_week_while_match_is_pending() {
         LIFESTYLE_PRO,
         None,
     );
+    let s0 = reach_opener();
     assert_eq!(s0.season_round, 0);
     assert!(
         !s0.week_fixtures.is_empty(),
-        "week 0 has a scheduled fixture"
+        "opening week has a scheduled fixture"
     );
     assert!(!s0.week_training_done, "fresh game hasn't trained yet");
 
@@ -854,6 +915,7 @@ fn card_free_opener_costs_energy_after_training() {
     let _g = serial();
     for seed in SEED..SEED + 20 {
         api::new_game(NAME.to_string(), POS_FWD, CLUB_ID, seed, LIFESTYLE_PRO, None);
+        reach_opener();
         let before = api::advance_week();
         let (after, result) = api::play_round(false);
         if result.yellow_cards == 0 && !result.red_card {

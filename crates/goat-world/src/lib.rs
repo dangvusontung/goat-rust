@@ -47,6 +47,7 @@ pub mod scouting;
 pub mod season;
 pub mod staff;
 pub mod transfers;
+pub mod weekly_national;
 pub mod workload;
 pub mod world;
 pub mod worldgen;

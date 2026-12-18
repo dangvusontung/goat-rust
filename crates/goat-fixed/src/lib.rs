@@ -33,7 +33,7 @@ impl Fixed {
     /// Construct from an integer `n`; result represents `n.000`.
     #[inline]
     pub const fn from_int(n: i32) -> Self {
-        Self(n * 1_000)
+        Self(n.saturating_mul(1_000))
     }
 
     /// Construct directly from the internal raw representation.
@@ -96,12 +96,13 @@ impl Sub for Fixed {
 
 /// `(a/1000) × (b/1000) → result/1000`.
 ///
-/// Uses i64 intermediate to avoid overflow for values up to ~±2 000.
+/// Uses an i64 intermediate and saturates unrepresentable results like Add and Sub.
 impl Mul for Fixed {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        Self(((self.0 as i64 * rhs.0 as i64) / 1_000) as i32)
+        let raw = (self.0 as i64 * rhs.0 as i64) / 1_000;
+        Self(raw.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
     }
 }
 
@@ -113,7 +114,8 @@ impl Div for Fixed {
     #[inline]
     fn div(self, rhs: Self) -> Self {
         debug_assert!(rhs.0 != 0, "Fixed: division by zero");
-        Self(((self.0 as i64 * 1_000) / rhs.0 as i64) as i32)
+        let raw = (self.0 as i64 * 1_000) / rhs.0 as i64;
+        Self(raw.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
     }
 }
 

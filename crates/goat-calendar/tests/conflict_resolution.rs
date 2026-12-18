@@ -313,3 +313,91 @@ fn playable_gate_league_and_cup_clash_resolves_to_exactly_one_match_per_day() {
     );
     assert_eq!(cup_final.original_day, 15);
 }
+
+#[test]
+fn final_day_postponement_is_played_in_live_and_headless_modes() {
+    for live in [true, false] {
+        let fixtures = vec![
+            league_fixture(1, 364),
+            cup_fixture(2, 364, FixtureImportance::DomesticCupFinal),
+        ];
+        let mut engine = CalendarEngine::new(42, season(vec![]), fixtures, competitions());
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        engine.register(Box::new(RecordingMatchStub { seen: seen.clone() }));
+        if live {
+            assert_eq!(engine.advance_until_flashpoint().day, 364);
+            assert_eq!(engine.advance_until_flashpoint().day, 367);
+            assert!(engine.advance_until_flashpoint().stops.is_empty());
+        } else {
+            engine.sim_season_headless(1);
+        }
+        assert_eq!(*seen.borrow(), vec![(364, vec![1]), (367, vec![2])]);
+        assert_eq!(engine.season.end_day, 364);
+    }
+}
+
+#[test]
+fn return_leg_clash_never_replays_the_first_leg() {
+    let mut second = cup_fixture(2, 30, FixtureImportance::DomesticCupEarly);
+    second.leg_for_id = Some(1);
+    let fixtures = vec![
+        cup_fixture(1, 16, FixtureImportance::DomesticCupEarly),
+        second,
+        league_fixture(3, 30),
+    ];
+    let window = CalendarWindow {
+        kind: WindowKind::InternationalBreak,
+        start_day: 31,
+        end_day: 46,
+    };
+    let mut engine = CalendarEngine::new(42, season(vec![window]), fixtures, competitions());
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    engine.register(Box::new(RecordingMatchStub { seen: seen.clone() }));
+    engine.sim_season_headless(1);
+    assert_eq!(
+        *seen.borrow(),
+        vec![(16, vec![1]), (30, vec![3]), (47, vec![2])]
+    );
+}
+
+#[test]
+fn first_leg_clash_also_checks_return_leg_calendar() {
+    let mut second = cup_fixture(2, 44, FixtureImportance::DomesticCupEarly);
+    second.leg_for_id = Some(1);
+    let fixtures = vec![
+        cup_fixture(1, 30, FixtureImportance::DomesticCupEarly),
+        second,
+        league_fixture(3, 30),
+        league_fixture(4, 48),
+    ];
+    let windows = vec![CalendarWindow {
+        kind: WindowKind::InternationalBreak,
+        start_day: 51,
+        end_day: 52,
+    }];
+    let mut engine = CalendarEngine::new(42, season(windows), fixtures, competitions());
+    engine.advance_bounded(31, false);
+    let day = |id| {
+        engine
+            .fixtures
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap()
+            .scheduled_day
+    };
+    assert_eq!((day(1), day(2)), (39, 53));
+}
+
+#[test]
+fn later_season_starts_at_its_first_day_without_replaying_last_year() {
+    let mut next = season(vec![]);
+    next.id = 2;
+    next.start_day = 365;
+    next.end_day = 729;
+    let mut engine = CalendarEngine::new(42, next, vec![league_fixture(1, 365)], competitions());
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    engine.register(Box::new(RecordingMatchStub { seen: seen.clone() }));
+    engine.tick_one_day();
+    assert_eq!(*seen.borrow(), vec![(365, vec![1])]);
+    assert_eq!(engine.clock.epoch_day, 366);
+}

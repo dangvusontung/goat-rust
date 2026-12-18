@@ -60,9 +60,10 @@ impl CalendarEngine {
         let calendar_rng = root.fork("calendar");
         // Sort by scheduled_day so iteration order is deterministic.
         fixtures.sort_by_key(|f| f.scheduled_day);
-        let season_id = season.id;
+        let mut clock = GameClock::new(season.id);
+        clock.epoch_day = season.start_day;
         CalendarEngine {
-            clock: GameClock::new(season_id),
+            clock,
             season,
             fixtures,
             competitions,
@@ -144,57 +145,45 @@ impl CalendarEngine {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let mut moved: Vec<FixtureId> = Vec::new();
         for bumped in &todays[1..] {
-            if moved.contains(&bumped.id) {
-                continue; // already carried along as a two-legged partner
-            }
-            let new_day = self.next_legal_day(day);
-            let delta = new_day - day;
-            self.reschedule_fixture(bumped.id, new_day);
-            moved.push(bumped.id);
-
-            // Carry the other leg of a two-legged tie along by the same delta, in
-            // either direction of the leg_for_id relation.
-            let mut partner_ids: Vec<FixtureId> = Vec::new();
-            if let Some(partner_id) = bumped.leg_for_id {
-                partner_ids.push(partner_id);
-            }
-            partner_ids.extend(
+            // Only future legs move with this fixture. Yesterday's first leg is
+            // history and must never be played a second time.
+            let mut group = vec![(bumped.id, day)];
+            group.extend(
                 self.fixtures
                     .iter()
-                    .filter(|f| f.leg_for_id == Some(bumped.id))
-                    .map(|f| f.id),
+                    .filter(|f| {
+                        f.scheduled_day > day
+                            && (bumped.leg_for_id == Some(f.id) || f.leg_for_id == Some(bumped.id))
+                    })
+                    .map(|f| (f.id, f.scheduled_day)),
             );
-            for partner_id in partner_ids {
-                if moved.contains(&partner_id) {
-                    continue;
-                }
-                if let Some(partner) = self.fixtures.iter().find(|f| f.id == partner_id) {
-                    let partner_new_day = partner.scheduled_day + delta;
-                    self.reschedule_fixture(partner_id, partner_new_day);
-                    moved.push(partner_id);
-                }
+
+            // The same shift must be legal for both legs. Ignore old slots
+            // vacated by this group when checking surrounding fixtures.
+            let delta = self.next_legal_shift(&group);
+            for (id, original) in group {
+                self.reschedule_fixture(id, original + delta);
             }
         }
         self.fixtures.sort_by_key(|f| f.scheduled_day);
     }
 
-    /// First day strictly after `from_day` that: isn't inside an active calendar
-    /// window, doesn't already carry another orbit fixture, and keeps at least
-    /// `MIN_REST_GAP_DAYS` clear of every other orbit fixture already scheduled.
-    fn next_legal_day(&self, from_day: u32) -> u32 {
-        let mut candidate = from_day + 1;
+    fn next_legal_shift(&self, group: &[(FixtureId, u32)]) -> u32 {
+        let mut delta = MIN_REST_GAP_DAYS;
         loop {
-            let in_window = !self.active_windows(candidate).is_empty();
-            let too_close = self
-                .fixtures
-                .iter()
-                .any(|f| f.is_orbit && f.scheduled_day.abs_diff(candidate) < MIN_REST_GAP_DAYS);
-            if !in_window && !too_close {
-                return candidate;
+            if group.iter().all(|&(_, day)| {
+                let candidate = day + delta;
+                !self.season.windows.iter().any(|w| w.contains(candidate))
+                    && !self.fixtures.iter().any(|f| {
+                        f.is_orbit
+                            && f.scheduled_day.abs_diff(candidate) < MIN_REST_GAP_DAYS
+                            && !group.iter().any(|&(id, _)| id == f.id)
+                    })
+            }) {
+                return delta;
             }
-            candidate += 1;
+            delta += 1;
         }
     }
 
@@ -251,7 +240,7 @@ impl CalendarEngine {
         // The ONLY increment of epoch_day.
         self.clock.epoch_day += 1;
 
-        if self.clock.epoch_day > self.season.end_day {
+        if self.season_ended(self.season.id) {
             self.on_season_boundary();
         }
 
@@ -268,7 +257,7 @@ impl CalendarEngine {
         let mut soft_buffer: Vec<DayReport> = Vec::new();
         loop {
             // Guard: stop if we've passed the season end (no more days to tick).
-            if self.clock.epoch_day > self.season.end_day {
+            if self.season_ended(self.season.id) {
                 return StopResult {
                     day: self.clock.epoch_day,
                     stops: core::mem::take(&mut soft_buffer),
@@ -358,7 +347,15 @@ impl CalendarEngine {
     }
 
     fn season_ended(&self, season_id: SeasonId) -> bool {
-        self.clock.current_season != season_id || self.clock.epoch_day > self.season.end_day
+        // Keep nominal dates intact, but drain this season's postponed
+        // fixtures before reporting the boundary in live and headless play.
+        self.clock.current_season != season_id
+            || (self.clock.epoch_day > self.season.end_day
+                && !self.fixtures.iter().any(|f| {
+                    f.is_orbit
+                        && f.original_day <= self.season.end_day
+                        && f.scheduled_day >= self.clock.epoch_day
+                }))
     }
 }
 

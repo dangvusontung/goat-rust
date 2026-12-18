@@ -3,6 +3,7 @@
 //! Evidence is accumulated during play (stored in WorldState counters).
 //! Axes are computed on demand — never stored as truth, always re-derived.
 
+use goat_core::state::WorldState;
 use goat_fixed::Fixed;
 
 /// Raw accumulated career evidence. All fields are simple counters from WorldState.
@@ -51,7 +52,7 @@ pub struct LegacyEvidence {
 
 /// The 7+1 legacy axes (all 0–100 Fixed).
 ///
-/// Icon and HeadToHead are stubs until Phase 9/10.
+/// HeadToHead is neutral. Use career_legacy for a player with an off-pitch profile.
 #[derive(Debug, Clone, Copy)]
 pub struct LegacyAxes {
     /// Trophy haul + decisive contributions to winning.
@@ -66,7 +67,7 @@ pub struct LegacyAxes {
     pub decisive: Fixed,
     /// One-club loyalty and club tenure.
     pub loyalty: Fixed,
-    /// Public profile and marketability (stub at 50).
+    /// Public profile and marketability (neutral without career data).
     pub icon: Fixed,
     /// Head-to-head vs contemporaries (stub at 50).
     pub head_to_head: Fixed,
@@ -90,7 +91,50 @@ impl LegacyAxes {
     }
 }
 
-/// Derive the 7+1 axes from accumulated evidence.
+/// Complete career projection shared by live views and retirement verdicts.
+pub struct CareerLegacy {
+    pub evidence: LegacyEvidence,
+    pub axes: LegacyAxes,
+    pub rankings: [(Fixed, usize, usize); crate::pantheon::NUM_SCHOOLS],
+}
+
+/// Always derive Icon from the same career snapshot as the sporting evidence.
+pub fn career_legacy(state: &WorldState) -> CareerLegacy {
+    let evidence = LegacyEvidence {
+        career_goals: state.pc_career_goals,
+        career_matches: state.pc_career_matches,
+        career_output_sum: state.pc_career_output_sum,
+        best_season_avg_output: state.pc_best_season_avg_output,
+        seasons_played: state.pc_seasons_played,
+        decisive_moments: state.pc_decisive_moments,
+        player_of_year_wins: state.pc_player_of_year_wins,
+        league_titles: state.pc_league_titles,
+        clubs_served: state.pc_clubs_served,
+        longest_club_tenure: state.pc_longest_club_tenure,
+        career_standout_matches: state.pc_career_standout_matches,
+        career_best_ovr: state.pc_career_best_ovr,
+        career_transfer_requests: state.pc_career_transfer_requests,
+        career_caps: state.pc_career_caps,
+        career_international_goals: state.pc_career_international_goals,
+        career_world_cups_won: state.pc_career_world_cups_won,
+        career_continental_championships_won: state.pc_career_continental_championships_won,
+    };
+    let mut axes = compute_axes(&evidence);
+    axes.icon = icon_axis(
+        state.pc_marketability,
+        state.pc_character_rep,
+        state.pc_sponsor_tier,
+        state.pc_bankrupt,
+    );
+    let rankings = crate::pantheon::all_rankings(&evidence, &axes);
+    CareerLegacy {
+        evidence,
+        axes,
+        rankings,
+    }
+}
+
+/// Derive axes from sporting evidence alone. Icon defaults to neutral here.
 ///
 /// All formulas use integer arithmetic to stay deterministic.
 pub fn compute_axes(ev: &LegacyEvidence) -> LegacyAxes {

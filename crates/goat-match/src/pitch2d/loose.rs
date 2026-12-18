@@ -189,7 +189,7 @@ impl Match {
                 }
                 return;
             }
-            let speed = loose.velocity.x.hypot(loose.velocity.y);
+            let speed = math::hypot(loose.velocity.x, loose.velocity.y);
             let deceleration = if self.mobile_rules {
                 TURF_DECELERATION
             } else {

@@ -179,6 +179,26 @@ pub fn sim_league_season_with_scores(
     season: u32,
     scores: &[goat_core::deep::DeepFixtureResult],
 ) -> Table {
+    sim_league_rounds(
+        world,
+        league_id,
+        clubs,
+        world_seed,
+        season,
+        crate::fixtures::ROUNDS_PER_SEASON,
+        scores,
+    )
+}
+
+fn sim_league_rounds(
+    world: &WorldGenesis,
+    league_id: LeagueId,
+    clubs: &[ClubId],
+    world_seed: u64,
+    season: u32,
+    rounds: usize,
+    scores: &[goat_core::deep::DeepFixtureResult],
+) -> Table {
     let scored = scores
         .iter()
         .filter(|r| r.season == season && r.league as usize == league_id)
@@ -190,7 +210,7 @@ pub fn sim_league_season_with_scores(
         })
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut table = Table::new(clubs);
-    for round in 0..crate::fixtures::ROUNDS_PER_SEASON {
+    for round in 0..rounds.min(crate::fixtures::ROUNDS_PER_SEASON) {
         let mut rng = GoatRng::new(
             world_seed
                 ^ ((season as u64) << 32)
@@ -217,8 +237,8 @@ pub fn sim_league_season_with_scores(
 /// The club list to treat as `league_id`'s CURRENT membership in the live pipeline:
 /// the persisted promotion-advanced `membership` (3 leagues × 20 club ids, flattened
 /// in tier order) when it covers this league's nation, else genesis-static.
-/// `membership` belongs to `nation` (the PC's nation); leagues of any other nation
-/// always fall through to the static list.
+/// The active nation comes first, followed by frozen pyramids from prior clubs.
+/// Club IDs identify each archived nation without an additional save field.
 pub fn effective_league_clubs(
     world: &WorldGenesis,
     nation: NationId,
@@ -227,11 +247,21 @@ pub fn effective_league_clubs(
 ) -> Vec<ClubId> {
     let league = &world.leagues[league_id];
     let per_league = crate::world::CLUBS_PER_DIV;
-    if league.nation == nation && membership.len() == crate::world::TIERS_PER_NATION * per_league {
+    let size = crate::world::TIERS_PER_NATION * per_league;
+    let mut blocks = membership.chunks_exact(size);
+    let active = blocks.next();
+    let selected = if league.nation == nation {
+        active
+    } else {
+        blocks.find(|block| {
+            world.clubs.get(block[0] as usize).map(|c| c.nation) == Some(league.nation)
+        })
+    };
+    if let Some(membership) = selected {
         let mut nation_leagues: Vec<&League> = world
             .leagues
             .iter()
-            .filter(|l| l.nation == nation)
+            .filter(|l| l.nation == league.nation)
             .collect();
         nation_leagues.sort_by_key(|l| l.tier as usize);
         if let Some(slot) = nation_leagues.iter().position(|l| l.id == league_id) {
@@ -244,13 +274,171 @@ pub fn effective_league_clubs(
     league.clubs.clone()
 }
 
+/// Resolve one nation's pyramid from the real final standings and two
+/// simulated sibling divisions. Called before leaving a country, or by the
+/// weekly opener for the destination. A domestic move uses only the latter.
+pub fn advance_weekly_pyramid(
+    world: &WorldGenesis,
+    state: &mut goat_core::state::WorldState,
+) -> Vec<PromoRelegationEvent> {
+    let active = state.pc_div_idx as usize;
+    let nation = world.leagues[active].nation;
+    let pending = state.pending_played_division.take();
+    let mut ids: Vec<_> = world
+        .leagues
+        .iter()
+        .filter(|l| l.nation == nation)
+        .map(|l| l.id)
+        .collect();
+    ids.sort_by_key(|&id| world.leagues[id].tier as usize);
+
+    let mut membership = vec![Vec::new(); world.leagues.len()];
+    let mut tables: Vec<_> = world.leagues.iter().map(|l| Table::new(&l.clubs)).collect();
+    for &id in &ids {
+        let clubs = effective_league_clubs(world, nation, &state.pc_nation_membership, id);
+        tables[id] = match pending.as_deref() {
+            Some(old) if old.division as usize == id => Table::from_raw(&old.table_raw, &clubs),
+            _ if id == active => Table::from_raw(&state.table_raw, &clubs),
+            _ => sim_league_season_with_scores(
+                world,
+                id,
+                &clubs,
+                state.world_seed,
+                state.season_number,
+                &state.deep_results,
+            ),
+        };
+        membership[id] = clubs;
+    }
+    let events =
+        apply_season_end_for_nation(world, &mut membership, nation, state.season_number, &tables);
+    let club = state.pc_club_idx as usize;
+    if let Some(&id) = ids.iter().find(|&&id| membership[id].contains(&club)) {
+        state.pc_div_idx = id as u8;
+    }
+    let size = crate::world::TIERS_PER_NATION * crate::world::CLUBS_PER_DIV;
+    let history = &mut state.pc_nation_membership;
+    history.splice(
+        ..size.min(history.len()),
+        ids.iter()
+            .flat_map(|&id| membership[id].iter().map(|&c| c as u32)),
+    );
+    events
+}
+
+/// Apply a weekly-career transfer using the same live league membership as
+/// fixture and offer generation. Invalid destinations leave the career intact.
+/// Dated competitions have a separate registration and fixture pipeline.
+pub fn transfer_weekly_player(
+    world: &WorldGenesis,
+    state: goat_core::state::WorldState,
+    target: ClubId,
+    wage: i64,
+    length: u32,
+) -> goat_core::state::WorldState {
+    use goat_core::state::{reduce, Intent};
+    let from = state.pc_club_idx as usize;
+    let old_league = state.pc_div_idx as usize;
+    let (Some(club), Some(source), Some(league)) = (
+        world.clubs.get(target),
+        world.clubs.get(from),
+        world.leagues.get(old_league),
+    ) else {
+        return state;
+    };
+    if target == from || length == 0 || wage < 0 {
+        return state;
+    }
+    let destination = world
+        .leagues
+        .iter()
+        .filter(|l| l.nation == club.nation)
+        .find_map(|l| {
+            let members =
+                effective_league_clubs(world, league.nation, &state.pc_nation_membership, l.id);
+            members.contains(&target).then_some((l.id, members))
+        });
+    let Some((division, members)) = destination else {
+        return state;
+    };
+    let mut state = state;
+    if state.can_start_next_weekly_season(crate::fixtures::ROUNDS_PER_SEASON as u32) {
+        if state.pc_moved_this_window {
+            return state;
+        }
+        if league.nation != club.nation {
+            advance_weekly_pyramid(world, &mut state);
+        } else if old_league != division {
+            state.pending_played_division = Some(Box::new(goat_core::state::PlayedDivision {
+                division: state.pc_div_idx,
+                table_raw: state.table_raw,
+            }));
+        }
+    }
+    let mut next = reduce(
+        state,
+        Intent::ExecuteTransfer {
+            to_club_idx: target as u16,
+            to_div_idx: division as u8,
+            new_wage: wage,
+            new_length: length,
+            new_club_name: club.name.clone(),
+            facilities_mult: club.facilities_mult(),
+            staff_mods: crate::staff::club_staff_mods(club.strength),
+            fee_bonus: i64::from(source.strength) * 3,
+        },
+        &mut GoatRng::new(0),
+    );
+    if next.pc_club_idx as usize != target {
+        return next;
+    }
+    if league.nation != club.nation && !next.pc_nation_membership.is_empty() {
+        let size = crate::world::TIERS_PER_NATION * crate::world::CLUBS_PER_DIV;
+        let history = &mut next.pc_nation_membership;
+        if let Some(index) = history
+            .chunks_exact(size)
+            .position(|block| block.contains(&(target as u32)))
+        {
+            history.rotate_left(index * size);
+        } else {
+            let mut leagues: Vec<_> = world
+                .leagues
+                .iter()
+                .filter(|l| l.nation == club.nation)
+                .collect();
+            leagues.sort_by_key(|l| l.tier as usize);
+            history.splice(
+                0..0,
+                leagues
+                    .iter()
+                    .flat_map(|l| l.clubs.iter().map(|&id| id as u32)),
+            );
+        }
+    }
+    if old_league != division {
+        // The old table is indexed by club position, not club ID. Reconstruct
+        // completed rounds from recorded scores and the same fallback as season end.
+        next.table_raw = sim_league_rounds(
+            world,
+            division,
+            &members,
+            next.world_seed,
+            next.season_number,
+            next.season_round as usize,
+            &next.deep_results,
+        )
+        .to_raw();
+    }
+    next
+}
+
 /// Overlay a persisted promotion-advanced membership onto the world's leagues
 /// in-place (the TUI's session-owned `WorldGenesis` variant of
 /// `effective_league_clubs`): the nation's 3 leagues get their clubs replaced;
 /// everything else stays genesis-static. No-op for an empty membership.
 pub fn overlay_nation_membership(world: &mut WorldGenesis, nation: NationId, membership: &[u32]) {
     let per_league = crate::world::CLUBS_PER_DIV;
-    if membership.len() != crate::world::TIERS_PER_NATION * per_league {
+    if membership.len() < crate::world::TIERS_PER_NATION * per_league {
         return;
     }
     let mut nation_leagues: Vec<LeagueId> = world
@@ -1119,6 +1307,27 @@ mod tests {
                 "every club must play every round"
             );
         }
+    }
+
+    #[test]
+    fn weekly_table_replays_only_completed_deep_rounds() {
+        let world = WorldGenesis::generate(11);
+        let clubs = &world.leagues[0].clubs;
+        let f = crate::fixtures::round_fixtures(11, 1, 0, clubs, 0)[0];
+        let score = goat_core::deep::DeepFixtureResult {
+            season: 1,
+            league: 0,
+            round: 0,
+            epoch_day: 0,
+            home: f.home as u32,
+            away: f.away as u32,
+            home_goals: 6, // More than the light simulation's five attempts.
+            away_goals: 0,
+        };
+        let played = sim_league_rounds(&world, 0, clubs, 11, 1, 1, &[score]);
+        assert!(played.entries.iter().all(|entry| entry.played() == 1));
+        let home = played.entries.iter().find(|e| e.club_id == f.home).unwrap();
+        assert_eq!((home.gf, home.ga), (6, 0));
     }
 
     #[test]

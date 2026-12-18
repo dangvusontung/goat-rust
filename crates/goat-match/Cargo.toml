@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# Pinned portable pitch arithmetic. Avoid target-selected math kernels.
+libm = { version = "=0.2.15", default-features = false }
 goat-rng    = { path = "../goat-rng"    }
 goat-fixed  = { path = "../goat-fixed"  }
 goat-core   = { path = "../goat-core"   }

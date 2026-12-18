@@ -19,3 +19,6 @@ goat-save   = { path = "../goat-save"   }
 goat-rng    = { path = "../goat-rng"    }
 goat-fixed  = { path = "../goat-fixed"  }
 goat-traits = { path = "../goat-traits" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
