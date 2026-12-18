@@ -1,0 +1,20 @@
+[workspace]
+[package]
+name="career"
+version="0.1.0"
+edition="2021"
+[lib]
+crate-type=["cdylib","staticlib"]
+[dependencies]
+serde={version="1",features=["derive"]}
+serde_json="1"
+miniz_oxide="0.8.9"
+goat-core   = { path = "../../../../goat-mobile-core/crates/goat-core"   }
+goat-match  = { path = "../../../../goat-mobile-core/crates/goat-match"  }
+goat-world  = { path = "../../../../goat-mobile-core/crates/goat-world"  }
+goat-meta   = { path = "../../../../goat-mobile-core/crates/goat-meta"   }
+goat-save   = { path = "../../../../goat-mobile-core/crates/goat-save"   }
+goat-rng    = { path = "../../../../goat-mobile-core/crates/goat-rng"    }
+goat-fixed  = { path = "../../../../goat-mobile-core/crates/goat-fixed"  }
+goat-traits = { path = "../../../../goat-mobile-core/crates/goat-traits" }
+libc="0.2"
