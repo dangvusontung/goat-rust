@@ -16,6 +16,7 @@ pub mod history;
 pub mod manager;
 pub mod names;
 pub mod national_tournament;
+pub mod weekly_national;
 
 /// One-based line numbers are persisted in career saves. Append new entries only.
 /// The first 20 retain the legacy league-country IDs. Zero means use the club country.

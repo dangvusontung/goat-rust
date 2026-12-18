@@ -94,6 +94,7 @@ impl Match {
     }
 
     pub fn quick_free_kick(&mut self) -> Result<(), &'static str> {
+        let _math = math::enter(self.portable_math);
         if !self.bounded
             || self.finished
             || self.pause == 0
@@ -111,6 +112,38 @@ impl Match {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn halftime_ends_advantage_before_second_half_kickoff() {
+        for team in [0, 1] {
+            let mut game = Match::new(42, false, None);
+            game.enable_version_two();
+            game.enable_mobile_rules();
+            game.enable_short_clock();
+            game.kickoff(team);
+            game.k = game.half_end() - 1;
+            let victim = team * 11 + 9;
+            game.take(victim);
+            game.p[victim].p = pt(game.x(team, 65.), 34.);
+            game.p[victim].dx = 3. * game.dir(team);
+            game.handle_foul((1 - team) * 11 + 3, victim, false);
+            game.review_advantage();
+            assert!(game.advantage.is_some());
+
+            game.k += 1;
+            game.simulate_tick();
+            assert!(game.advantage.is_none());
+            assert_eq!(game.team, 1);
+            game.k += 1;
+            game.simulate_tick();
+            assert_eq!(game.team, 1);
+            assert!(game.restart.is_none());
+            assert!(!game.records().iter().any(|r| matches!(
+                r.incident,
+                Incident::AdvantageRecalled | Incident::AdvantageRealised
+            )));
+        }
+    }
+
     #[test]
     fn advantage_can_be_played_or_recalled_for_the_original_foul() {
         let mut m = Match::new(42, false, None);
@@ -137,6 +170,7 @@ mod tests {
 
 impl Match {
     pub fn restart_after_external_interference(&mut self) -> Result<(), &'static str> {
+        let _math = math::enter(self.portable_math);
         if !self.bounded || self.finished || self.pause > 0 {
             return Err("Ball is not in play");
         }
@@ -149,6 +183,7 @@ impl Match {
         incorrect_technique: bool,
         enters_field: bool,
     ) -> Result<(), &'static str> {
+        let _math = math::enter(self.portable_math);
         if !self.bounded || self.restart != Some(Restart::Throw) || self.pause == 0 {
             return Err("No throw-in pending");
         }
@@ -176,6 +211,7 @@ pub(super) struct Award {
 
 impl Match {
     pub fn retake_restart(&mut self) -> Result<(), &'static str> {
+        let _math = math::enter(self.portable_math);
         let award = self.award.ok_or("No restart award")?;
         if self.finished || (self.restart.is_none() && self.restarted_by.is_none()) {
             return Err("Restart already completed");
@@ -206,6 +242,7 @@ impl Match {
         x: f64,
         y: f64,
     ) -> Result<(), &'static str> {
+        let _math = math::enter(self.portable_math);
         if !self.bounded
             || self.pause == 0
             || self.restart.is_some()
@@ -324,6 +361,7 @@ pub enum OpponentContact {
 impl Match {
     /// An opponent's deliberate play starts a new offside phase, except for a deliberate save.
     pub fn classify_opponent_touch(&mut self, kind: OpponentContact) {
+        let _math = math::enter(self.portable_math);
         if matches!(kind, OpponentContact::DeliberatePlay) {
             self.offside_candidates = 0;
         }
@@ -331,6 +369,7 @@ impl Match {
 
     /// The contact solver supplies the player and position of actual involvement.
     pub fn interfering_attacker(&mut self, attacker: usize, x: f64, y: f64) -> bool {
+        let _math = math::enter(self.portable_math);
         if !self.bounded
             || self.pause > 0
             || attacker >= 22
@@ -358,6 +397,7 @@ impl Match {
         victim: usize,
         end: [f64; 2],
     ) -> Result<(), &'static str> {
+        let _math = math::enter(self.portable_math);
         if !self.bounded
             || self.pause > 0
             || self.finished
@@ -611,6 +651,41 @@ mod order_tests {
 #[cfg(test)]
 mod slide_tests {
     use super::*;
+
+    #[test]
+    fn slide_penalty_exposes_a_single_substitution_window_live_and_in_replay() {
+        let mut m = Match::new(42, true, None);
+        m.enable_version_two();
+        m.enable_mobile_rules();
+        m.set_controlled_outfielder(2).unwrap();
+        let reserve = m
+            .register_reserve(0, &PlayerView::zeroed("Reserve"))
+            .unwrap();
+        m.k = 12;
+        m.p[2].p = pt(10., 34.);
+        m.p[2].dx = 6.;
+        m.p[20].p = pt(11., 34.);
+        m.p[20].dx = -5.;
+        m.take(20);
+        m.pending = m.decision();
+        let mut replay = m.clone();
+        let pick = json!("slide");
+        let batch = m.advance(Some(&pick)).unwrap();
+        assert!(matches!(batch.restart, Some((Restart::Penalty, 1))));
+        assert_eq!(batch.end_tick, Some(13));
+        assert_eq!(replay.headless_batch(Some(&pick)).unwrap(), (13, false));
+        for game in [&mut m, &mut replay] {
+            assert!(game.dismissed[2]);
+            game.substitute(8, reserve).unwrap();
+        }
+        let continued = m.advance(None).unwrap();
+        assert!(continued.frames.len() > 1);
+        assert_eq!(
+            continued.end_tick,
+            Some(replay.headless_batch(None).unwrap().0)
+        );
+    }
+
     #[test]
     fn high_speed_slide_can_dismiss_without_a_prior_caution() {
         let mut m = Match::new(42, true, None);

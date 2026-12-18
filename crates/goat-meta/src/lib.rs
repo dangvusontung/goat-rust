@@ -10,9 +10,13 @@ pub mod legacy;
 pub mod pantheon;
 pub mod pundits;
 pub mod reputation;
+mod weekly_season;
+pub use weekly_season::{settle_weekly_season, settle_weekly_season_with_economy, SeasonSummary};
 
 pub use awards::{compute_golden_boot, compute_player_of_year, AwardResult};
-pub use legacy::{compute_axes, icon_axis, LegacyAxes, LegacyEvidence, AXIS_NAMES};
+pub use legacy::{
+    career_legacy, compute_axes, icon_axis, CareerLegacy, LegacyAxes, LegacyEvidence, AXIS_NAMES,
+};
 pub use pantheon::{
     all_rankings, rank_in_canon, PastGreat, School, CANON, NUM_CANON, NUM_SCHOOLS, SCHOOLS,
 };

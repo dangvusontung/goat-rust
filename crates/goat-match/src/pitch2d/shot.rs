@@ -61,7 +61,7 @@ impl Match {
         if self.offside_candidates != 0 && !m.rebounds {
             let eye = self.p[keeper].p;
             let ray = pt(self.b.x - eye.x, self.b.y - eye.y);
-            let length = ray.x.hypot(ray.y);
+            let length = math::hypot(ray.x, ray.y);
             let approaching = -(ray.x * m.vx + ray.y * m.vy);
             if length > 0.1 && length <= 10. && approaching > 0. && m.z < 2.3 {
                 let base = 11 * (m.shooter / 11);

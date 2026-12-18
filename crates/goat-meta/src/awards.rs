@@ -59,65 +59,46 @@ fn ai_competitor_score(
     base_min + rng.next_range_u64(0, range - 1) as i32
 }
 
-/// Compute the Player of the Year award for a season.
-///
-/// The PC competes against a seeded pool of AI players. The highest score wins.
-/// `pc_output` is the PC's average output this season (0–100).
-/// `pc_goals` is used as a tiebreaker.
+/// Stable order preserves the existing tie rule (player first, then AI pool order).
+fn rank_award(
+    award_name: &'static str,
+    pc_name: &str,
+    pc_score: i32,
+    ai: impl Iterator<Item = (i32, &'static str)>,
+) -> AwardResult {
+    let mut candidates = vec![(pc_score, pc_name, true)];
+    candidates.extend(ai.map(|(score, name)| (score, name, false)));
+    candidates.sort_by_key(|&(score, _, _)| std::cmp::Reverse(score));
+    let (winner_score, winner_name, pc_won) = candidates[0];
+    AwardResult {
+        award_name,
+        winner_name: winner_name.to_string(),
+        runner_up_name: candidates.get(1).map(|(_, name, _)| name.to_string()),
+        pc_won,
+        pc_score,
+        winner_score,
+    }
+}
+
+/// Compute Player of the Year using average season output.
 pub fn compute_player_of_year(
     pc_name: &str,
     pc_output: i32,
-    _pc_goals: u32, // future tiebreaker
+    _pc_goals: u32,
     season: u32,
     world_seed: u64,
 ) -> AwardResult {
-    let pc_score = pc_output;
-
-    // 8 AI competitors per season.
-    let mut best_ai_score = 0i32;
-    let mut best_ai_name = "";
-    let mut second_ai_score = 0i32;
-    let mut second_ai_name = "";
-
-    for i in 0..8u8 {
-        let ai_score = ai_competitor_score(world_seed, season, i, 55, 90);
-        let ai_name = AI_NAMES[i as usize % AI_NAMES.len()];
-        if ai_score > best_ai_score {
-            second_ai_score = best_ai_score;
-            second_ai_name = best_ai_name;
-            best_ai_score = ai_score;
-            best_ai_name = ai_name;
-        } else if ai_score > second_ai_score {
-            second_ai_score = ai_score;
-            second_ai_name = ai_name;
-        }
-    }
-
-    let pc_won = pc_score >= best_ai_score;
-
-    if pc_won {
-        AwardResult {
-            award_name: "Player of the Year",
-            winner_name: pc_name.to_string(),
-            runner_up_name: Some(best_ai_name.to_string()),
-            pc_won: true,
-            pc_score,
-            winner_score: pc_score,
-        }
-    } else {
-        AwardResult {
-            award_name: "Player of the Year",
-            winner_name: best_ai_name.to_string(),
-            runner_up_name: if second_ai_name.is_empty() {
-                None
-            } else {
-                Some(second_ai_name.to_string())
-            },
-            pc_won: false,
-            pc_score,
-            winner_score: best_ai_score,
-        }
-    }
+    rank_award(
+        "Player of the Year",
+        pc_name,
+        pc_output,
+        (0..8).map(|i| {
+            (
+                ai_competitor_score(world_seed, season, i, 55, 90),
+                AI_NAMES[i as usize],
+            )
+        }),
+    )
 }
 
 /// Compute the League Golden Boot (top scorer) for the PC's division.
@@ -127,35 +108,51 @@ pub fn compute_golden_boot(
     season: u32,
     world_seed: u64,
 ) -> AwardResult {
-    let pc_score = pc_goals as i32;
+    rank_award(
+        "Golden Boot",
+        pc_name,
+        pc_goals as i32,
+        (8..16).map(|i| {
+            (
+                ai_competitor_score(world_seed, season, i, 5, 28),
+                AI_NAMES[i as usize],
+            )
+        }),
+    )
+}
 
-    let mut best_ai = 0i32;
-    let mut best_ai_name = "";
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for i in 8..16u8 {
-        let ai_goals = ai_competitor_score(world_seed, season, i, 5, 28);
-        let ai_name = AI_NAMES[i as usize % AI_NAMES.len()];
-        if ai_goals > best_ai {
-            best_ai = ai_goals;
-            best_ai_name = ai_name;
-        }
+    #[test]
+    fn award_ties_keep_player_priority_and_ai_order() {
+        let rivals = [(90, "First"), (90, "Second")];
+        let win = rank_award("Award", "Player", 90, rivals.into_iter());
+        assert!(win.pc_won);
+        assert_eq!(win.runner_up_name.as_deref(), Some("First"));
+        let loss = rank_award("Award", "Player", 89, rivals.into_iter());
+        assert!(!loss.pc_won);
+        assert_eq!(loss.winner_name, "First");
+        assert_eq!(loss.runner_up_name.as_deref(), Some("Second"));
     }
 
-    let pc_won = pc_score >= best_ai;
-    AwardResult {
-        award_name: "Golden Boot",
-        winner_name: if pc_won {
-            pc_name.to_string()
-        } else {
-            best_ai_name.to_string()
-        },
-        runner_up_name: if pc_won {
-            Some(best_ai_name.to_string())
-        } else {
-            None
-        },
-        pc_won,
-        pc_score,
-        winner_score: if pc_won { pc_score } else { best_ai },
+    #[test]
+    fn second_place_includes_the_player_in_either_award() {
+        for (start, low, high) in [(0, 55, 90), (8, 5, 28)] {
+            let mut scores: Vec<_> = (start..start + 8)
+                .map(|i| ai_competitor_score(42, 1, i, low, high))
+                .collect();
+            scores.sort_unstable();
+            let score = scores[7] - 1;
+            assert!(score > scores[6], "{scores:?}");
+            let result = if start == 0 {
+                compute_player_of_year("Player", score, 0, 1, 42)
+            } else {
+                compute_golden_boot("Player", score as u32, 1, 42)
+            };
+            assert!(!result.pc_won);
+            assert_eq!(result.runner_up_name.as_deref(), Some("Player"));
+        }
     }
 }

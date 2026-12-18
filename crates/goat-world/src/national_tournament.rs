@@ -237,6 +237,7 @@ fn simulate_round_robin_group(
     ctx: &RoundRobinCtx,
     group_idx: usize,
     nations: &[NationId],
+    scores: &mut dyn FnMut(NationId, u32),
 ) -> Vec<NationStanding> {
     let mut standings: Vec<NationStanding> = nations
         .iter()
@@ -281,6 +282,8 @@ fn simulate_round_robin_group(
                 ctx.elapsed_weeks,
             );
             let (hg, ag) = sim_team_match(home_str, away_str, &mut rng);
+            scores(home_nation, hg);
+            scores(away_nation, ag);
             standings[home_idx].gf += hg;
             standings[home_idx].ga += ag;
             standings[away_idx].gf += ag;
@@ -335,6 +338,16 @@ pub fn simulate_qualifying_cycle(
     world_seed: u64,
     tournament_season: u32,
 ) -> QualifyingCycleResult {
+    qualifying_with_scores(world, pop, world_seed, tournament_season, &mut |_, _| {})
+}
+
+fn qualifying_with_scores(
+    world: &WorldGenesis,
+    pop: &Population,
+    world_seed: u64,
+    tournament_season: u32,
+    scores: &mut dyn FnMut(NationId, u32),
+) -> QualifyingCycleResult {
     let ctx = RoundRobinCtx {
         world,
         pop,
@@ -350,7 +363,7 @@ pub fn simulate_qualifying_cycle(
         .enumerate()
         .map(|(group_idx, nations)| QualifyingGroupResult {
             group_idx,
-            standings: simulate_round_robin_group(&ctx, group_idx, &nations),
+            standings: simulate_round_robin_group(&ctx, group_idx, &nations, scores),
         })
         .collect();
     QualifyingCycleResult { groups }
@@ -406,6 +419,17 @@ pub fn simulate_tournament_group_stage(
     tournament_season: u32,
     groups: &[Vec<NationId>],
 ) -> Vec<Vec<NationStanding>> {
+    groups_with_scores(world, pop, world_seed, tournament_season, groups, &mut |_, _| {})
+}
+
+fn groups_with_scores(
+    world: &WorldGenesis,
+    pop: &Population,
+    world_seed: u64,
+    tournament_season: u32,
+    groups: &[Vec<NationId>],
+    scores: &mut dyn FnMut(NationId, u32),
+) -> Vec<Vec<NationStanding>> {
     let ctx = RoundRobinCtx {
         world,
         pop,
@@ -418,7 +442,7 @@ pub fn simulate_tournament_group_stage(
     groups
         .iter()
         .enumerate()
-        .map(|(group_idx, nations)| simulate_round_robin_group(&ctx, group_idx, nations))
+        .map(|(group_idx, nations)| simulate_round_robin_group(&ctx, group_idx, nations, scores))
         .collect()
 }
 
@@ -554,7 +578,18 @@ pub fn simulate_national_tournament(
     world_seed: u64,
     tournament_season: u32,
 ) -> NationalTournamentResult {
-    let qualifying = simulate_qualifying_cycle(world, pop, world_seed, tournament_season);
+    tournament_with_scores(world, pop, world_seed, tournament_season, &mut |_, _| {})
+}
+
+/// Stream each team's score once per fixture without changing the draw or its RNG.
+pub(crate) fn tournament_with_scores(
+    world: &WorldGenesis,
+    pop: &Population,
+    world_seed: u64,
+    tournament_season: u32,
+    scores: &mut dyn FnMut(NationId, u32),
+) -> NationalTournamentResult {
+    let qualifying = qualifying_with_scores(world, pop, world_seed, tournament_season, scores);
     let finalists = qualifying_finalists(&qualifying);
     debug_assert_eq!(
         finalists.len(),
@@ -563,11 +598,15 @@ pub fn simulate_national_tournament(
 
     let groups = draw_tournament_groups(world_seed, tournament_season, &finalists);
     let tournament_groups =
-        simulate_tournament_group_stage(world, pop, world_seed, tournament_season, &groups);
+        groups_with_scores(world, pop, world_seed, tournament_season, &groups, scores);
     let advancers = tournament_group_advancers(&tournament_groups);
     debug_assert_eq!(advancers.len(), 4);
 
     let knockout = simulate_national_knockout(world, pop, world_seed, tournament_season, advancers);
+    for tie in knockout.iter().flat_map(|round| &round.ties) {
+        scores(tie.nation_a, tie.goals_a);
+        scores(tie.nation_b, tie.goals_b);
+    }
     let champion = knockout
         .last()
         .and_then(|r| r.winners().first().copied())

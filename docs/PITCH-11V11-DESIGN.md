@@ -144,3 +144,64 @@ The failed step-over and failed take-on have different possession outcomes. The 
 Save the versioned compact event log, player/team identity information needed for historical display, and the final statistics together under one match ID. Commit them atomically and make retries idempotent. Checkpoints include the event cursor, pending actions and any open possession interval. Undo discards the abandoned suffix; the final report references only the committed branch. Rebuilding statistics from its incidents must reproduce every stored total, and each contribution must be traceable to an incident or interval.
 
 Keep text history distinct from full spatial replay. Flutter can generate sentences after reload from typed fields. Measure on-device history growth separately from APK size and peak memory during play. Record median and p95 saved bytes per completed match with **All Actions** enabled and the storage required for 38 matches. The action count and encoded record size need measurement before setting a storage budget.
+
+### Interactive V2 and saved matches, 17 December 2026
+
+Half-time clears pending advantage before the second-half kick-off. A foul in the first half cannot change second-half possession.
+
+A live V2 match returns the first restart frame at the end of a batch. The client can pause there for substitutions or continue immediately. Later countdown frames can appear in the following batch without opening another window. Replay also respects the tick of recorded commands inside a stoppage so that a substitution saved under the previous batching policy can still be applied.
+
+Opening a V2 report now reconstructs the match and checks team totals and the ordered action stream as well as the replay digest. A mismatch rejects both loadReport and replayReport. Reports predating V2 remain available for display without replay verification. Saved files are not rewritten during these checks.
+
+### Recovering a native V2 preview, 18 December 2026
+
+The JSON entry point stays `pitch_request`. A V2 seed with `guarded: true` starts at turn 0. Keep the new session `id` from the seed tuple. Read `{id, sync: true}` for the current `turn`, `endTick` and stable `matchId`. Submit the displayed `id`, `tick` and `turn` with gameplay commands, bench and point queries and report saves. Each successful pick, continue, substitution or undo increments turn once. Reads, saves and rejected commands leave it unchanged. Undo can rewind the tick. A client without the flag keeps the original ID/tick checks.
+
+For the career scenario, `snapshotPath` selects a frozen save even when another career is active. Missing or unreadable snapshots fail the seed. For a guarded preview created without a career, `defaultRoster: true` reproduces the generated lineup independently of the current career. These two inputs are mutually exclusive. Legacy `savePath` remains a fallback when there is no active career.
+
+To recover, reissue the original seed and roster with `resumeMatchId` from the journal. This key is the pair of positive decimal numbers separated by a hyphen issued by Rust. Rebind commands to the new session ID. Check the expected tick and turn before each command. Replay only successful gameplay inputs, including undos. Preview results never advance the career. At full time, retry `saveReport` before removing the journal. An identical retry returns the stored report without replacement. Conflicting IDs fail unless the legacy replay checks below succeed. Writers and undo lock a persistent `.history.lock` file. Under the lock, check both archive formats before writing. Flush and sync the temporary file, rename it atomically in the same directory, then sync the directory on Unix. A subsequent save for the same ID removes an interrupted temporary file. Keep the lock file in place across launches.
+
+New sessions request `portableMath:true` at seed time. Preserve that flag on resume and leave it absent for old journals. Only legacy GP02 reports without `initial.portable_math` can try the historical Android and Linux distance calculations after native replay fails. A cross-platform retry requires identical keys, kickoff, commands and all metadata. Each report must reproduce its own actions, details (including restart coordinates) and digest exactly in one complete replay. Return the original bytes on success. The digest checks simulation consistency and provides no authentication of the author.
+
+`loadReport` accepts versions 1 and 2. V1 validates the two team totals and typed action list. Archives lacking display fields receive placeholder names and a half-time tick from the action stream, falling back to 13500. V1 auxiliary details are omitted. The stored file is unchanged. V2 also checks the lineup size and clock against replay. Unknown versions are rejected.
+
+Android acquires the history lock with Bionic `flock(LOCK_EX)` and retries interrupted calls. Other platforms use `File::lock`. The open file holds the lock through publication and directory sync. Save errors identify the failed I/O step, including opening the lock file, acquiring the lock, writing, syncing and renaming.
+
+## Unity friendly handoff · milestone 1, 19 December 2026
+
+The Unity client can take over one possession in either of two default-roster friendlies. The bridge uses the existing `pitch_request` interface. Start with `momentFixture`, `guarded`, `portableMath`, `mobileRules`, `shortClock` and `defaultRoster` set to true, `training` false, `engineVersion` 2, `role` forward and `scenario` career. Choose seed 2 for tick 377 in the first half or seed 1 for tick 755 in the second. Both run from the initial state with automatic choices up to the decision. Regular sessions remain separate.
+
+1. Include the current `id`, `tick` and `turn`. Send `beginMoment: true` after playing the final frame of the decision batch. An ineligible tick returns null. At the selected decision, the response includes a ticket, rules version, `clock240` within the half, direction, participants, positions and velocities in metres and seconds, ball centre height, score and the remaining players' 5 Hz tracks. Reopening a pending possession returns the same snapshot. Other choices wait for resolution.
+2. Persist the ticket. Before submitting a result persist the complete `resolveMoment` object with its ticket. The object contains the integer `steps`, the three player poses with slots, a ball with `lastTouch`, a `shot` flag and an outcome. Supported outcomes are `goal`, `keeper`, `tackle`, `out`, `loose`, `carry` and `shoot`. Use `shoot` to pass an unlaunched shot back to the engine. Set `shot` for a flight already simulated in Unity.
+3. The match validates the result on a copy. The ACK contains the absolute `endTick`, next turn, digest, score, `clock240`, contact frame, events and the batch for continuation. Advance using the ACK cursor and `continue: true`. A repeat of the same ticket and payload returns the original ACK. Conflicting results and invalidated branches are rejected. On process restart use `resumeMatchId`, replay the command journal and reopen the ticket before applying a saved result.
+4. A normal live short-clock tick costs 1,440 units of 1/240 s. A possession contributes exactly its step count, across rounded-up groups of 48 steps. Maximum control is 1,440 steps, maximum including shot is 2,400. Camera motion has no cost. A v3 report carries inclusive `momentSpans` triples of first tick, last tick and actual steps. Replaying a report validates the result digest. Existing v2 reports retain the previous clock rules.
+
+The 19 background tracks decelerate to rest over two seconds. Loose-ball return currently preserves horizontal velocity. Career handoffs, general opportunity selection and a live fourth participant remain outside this trial. See [the protocol test](../crates/goat-bridge/tests/pitch_moment_bridge.rs) and [the match implementation](../crates/goat-match/src/pitch2d/moment.rs).
+
+### Frame interpolation at kickoff
+
+A frame with `reset: true` signals a discontinuous placement. For kickoff it applies to the placement tick only, including the first frame of either half and the restart following a goal. The caption can still read “Giao bóng” during subsequent live ticks. Interpolate between those samples normally. The kickoff marker is transient and excluded from the checkpoint and report digest. Other restarts retain their existing placement signal.
+
+### Kickoff pass
+
+Set `kickoffBackPass: true` in the initial pitch request to play a ground pass before the carrier AI moves at kickoff. This applies to both halves and restarts after goals. The taker releases the ball from the centre spot toward a teammate 11 m back and 4 m to one side, relative to the attacking direction. The default outlet is No. 8, followed by No. 7, No. 6 and then an eligible outfield teammate. The simulation uses normal pass physics and records the pass and its outcome. Training and short demos ignore the option.
+
+The match stores the activation tick in `kickoff_pass_from`. Ordinary matches start at tick 0. A seeded `momentFixture` keeps its original lead-in until the chosen handoff tick so its starting situation remains reproducible. Omitting the option preserves the previous behaviour and leaves the field out of serialized match state, including the initial state used for report replay.
+
+## Unity off-ball taps in a live friendly · M2a
+
+Start a separate default-roster match via `pitch_request`. Use a seed, `engineVersion` 2, `role` forward, `scenario` career, `training` false, and enable `liveTap`, `guarded`, `mobileRules`, `portableMath`, `shortClock`, `kickoffBackPass` and `defaultRoster`. Omit `momentFixture`, demos and save paths. The first batch contains the kickoff at tick 0. Store the match ID from sync for `resumeMatchId`. This mode leaves the existing decision-based and 3D fixtures unchanged.
+
+Each subsequent request contains the latest `id`, `tick`, `turn` and `continue` set to true. Optionally include one `tap` object. An example of each type follows.
+
+```json
+{"type":"runTo","x":72.0,"y":20.0}
+{"type":"press","id":17}
+```
+
+Coordinates use the fixed 105 × 68 m Rust pitch. The press ID comes from the visible frame's `tapState.ownerId`. The existing frame's `owner` is the roster slot. Check ownership before submission. A stale press must never switch to the next receiver. The last valid tap during interpolation from N to N+1 is sent at cursor N+1, effective from N+2. Rust advances one live sample per request and can group the goal pause through kickoff placement. Always use the returned `endTick` and `turn`. Simulation decisions use the existing automatic choice, falling back to the first option. Picks, undo, substitutions and 3D handoffs are unavailable in this mode.
+
+- Each frame has `tapState` with status, team, ownerId, target, partner, x and y. Status is one of `idle`, `run`, `press`, `cover`, `arrived` or `cancelled`. An eligible presser gets priority within 0.45 s of the selected teammate's arrival estimate and aims 0.2–0.6 s ahead of the ball carrier. Otherwise No. 10 screens a passing lane. Movement, fatigue, challenges and discipline use the existing pitch logic.
+- Malformed requests return an error. A well-formed but ineligible tap can return `tapAccepted` false while advancing play. Store only `acceptedTap` entries returned by the bridge. They carry tick, effectiveTick, seq, source and tap. Record the last returned cursor independently. No per-frame checkpoint or synthetic AI command is required.
+- Restore a fresh live match at tick and turn 0 with the original seed and match ID. Send `restoreLive` containing the saved tick and the ordered commands array. The bridge validates replay before replacing the fresh state. A cursor inside a grouped stoppage is invalid. Full-time `saveReport` uses format 4 with the initial state and sparse manual commands. Format 2 and 3 retain their existing replay paths.
+- Run `cargo test --offline -p goat-match` and `cargo test --offline -p goat-bridge --test 'pitch_*' --no-fail-fast`. The focused integration test is `crates/goat-bridge/tests/pitch_live_tap.rs`.

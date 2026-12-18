@@ -1141,3 +1141,22 @@ fn old_v18_save_without_career_base_year_defaults_to_2025() {
     let restored = to_world_state(&loaded, &test_world());
     assert_eq!(restored.career_base_year, 2025);
 }
+
+#[test]
+fn replacing_slot_preserves_previous_open_snapshot() {
+    use std::io::Read;
+    let mut state = setup_state();
+    let view = state.players.snapshot(state.pc_player_id.unwrap());
+    let path = std::env::temp_dir().join(format!("goat-snapshot-{}", std::process::id()));
+    state.pc_epoch_day = 12;
+    save_to_file(&from_world_state(&state, &view), &path).unwrap();
+    let mut reader = std::fs::File::open(&path).unwrap();
+    state.pc_epoch_day = 13;
+    save_to_file(&from_world_state(&state, &view), &path).unwrap();
+    let mut old = Vec::new();
+    reader.read_to_end(&mut old).unwrap();
+    let new = load_from_file(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(new.pc_epoch_day, 13);
+    assert_eq!(goat_save::save::from_bytes(&old).unwrap().pc_epoch_day, 12);
+}

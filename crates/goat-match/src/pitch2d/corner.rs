@@ -81,6 +81,7 @@ impl Match {
     }
 
     pub fn play_short_corner(&mut self) -> Result<(), &'static str> {
+        let _math = math::enter(self.portable_math);
         let p = self.corner_plan.ok_or("No short corner available")?;
         if self.finished || self.restart != Some(Restart::Corner) {
             return Err("No corner pending");
