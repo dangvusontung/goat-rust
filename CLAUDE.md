@@ -4,14 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-Single-career football life-sim. Headless deterministic simulation core in Rust. The real,
-shipping renderer is **Flutter mobile**, built against `goat-bridge` (FFI via
-flutter_rust_bridge; see `docs/CLIENT-IMPL.md` + `docs/FLUTTER-APP-GUIDE.md`). `goat-tui`
-(terminal) and `goat-web` (WASM browser demo) are **internal dev/testing harnesses** —
-they exercise the same core through the same intent/state contract a real renderer would,
-which is how they double as manual playability checks during development, but they are not
-the target product. The core never knows the difference between any of the three. 100%
-offline at runtime.
+Single-career football life-sim with a deterministic, offline Rust core. The
+[Unity mobile client](spikes/unity_vision/README.md) calls Rust through the
+Career plugin. Flutter and Flame are temporarily deprecated. Keep the legacy
+bindings available for compatibility. `goat-tui` and `goat-web` are internal
+testing harnesses.
 
 ## Commands
 
@@ -83,8 +80,8 @@ These are load-bearing. Violating any of them is a bug even if all tests pass.
   functions; renderers send intents and read state. **All player-facing text lives in
   core data as template + slot** (so any future renderer gets it for free); the TUI
   only formats and prints.
-- **The renderer is dumb.** This applies to every renderer — the shipping Flutter app
-  (via `goat-bridge`) and the `goat-tui`/`goat-web` dev harnesses alike — zero simulation
+- **The renderer is dumb.** This applies to every renderer — the Unity app
+  (via `spikes/unity_vision/Career`) and the `goat-tui`/`goat-web` dev harnesses alike — zero simulation
   logic, zero rules, zero randomness. If you find yourself computing a game outcome in a
   renderer, stop — that code belongs in core. The litmus test: deleting any one of them
   must lose no game logic.
@@ -133,7 +130,7 @@ goat/
     goat-traits/        # traits & mastery system (MasteryTier, TraitId, PlayerTraits)
     goat-calendar/      # time orchestrator: day-tick loop, flashpoint arbitration,
                         #   conflict resolution, season boundary pipeline, RNG forking
-    goat-bridge/        # FFI bridge for the real Flutter app, via flutter_rust_bridge 2.9.0
+    goat-bridge/        # Shared career API and legacy Flutter bindings
                         #   (static lib; see docs/CLIENT-IMPL.md + docs/FLUTTER-APP-GUIDE.md).
                         #   This is the shipping renderer's integration point.
     goat-training/      # training routines/intensity/growth (Phase 3.5 target — in the
@@ -172,7 +169,7 @@ is absolute.
 The simulation follows a strict unidirectional data flow:
 
 ```
-Renderer (Flutter via goat-bridge — shipping; goat-tui / goat-web — dev harnesses)
+Renderer (Unity via Career, legacy Flutter via goat-bridge, goat-tui / goat-web for testing)
   ↓ sends Intent
 goat-core::reduce(WorldState, Intent, &mut RngSource) → WorldState
   ↑ reads state (no mutation)
@@ -186,20 +183,17 @@ goat-core::reduce(WorldState, Intent, &mut RngSource) → WorldState
 `goat-match` is invoked by the renderer directly (not by `reduce()`); the renderer drives
 beat-by-beat match play and reports the `MatchResult` back via an Intent.
 
-`goat-web` links `goat-core`/`goat-match`/`goat-world`/`goat-meta`/`goat-calendar` straight
-into a `wasm-bindgen` cdylib and exposes a JSON-string session API to `web/main.js` — it does
-not go through `goat-bridge`, which is the separate flutter_rust_bridge FFI surface the real
-Flutter app builds against. New core functionality should stay reachable from the shipping
-path (`goat-bridge`); `goat-tui`/`goat-web` don't need to track it in lockstep since they're
-test harnesses, but keep them close enough to still be useful for manual verification — per
-`docs/FLUTTER-APP-GUIDE.md` §0, `goat-bridge`'s surface already lags several design rounds
-behind the core (see `tasks/TASK-BRIDGE-refresh.md`), which is the actual integration debt
-to track, not a TUI/web gap.
+`goat-web` links the Rust crates directly into its WebAssembly module.
+`spikes/unity_vision/Career/build.rs` imports the shared API modules from
+`crates/goat-bridge/src` in this same checkout. Keep new mobile features
+reachable through the Unity adapter and exercise them with `bash run.sh Test`
+in `spikes/unity_vision`.
 
-`goat-save` persists only the fields that cannot be rederived from the world seed.
-The save format is v4; see `goat-save/src/save.rs` for the `SaveData` struct.
+`goat-save` writes layout 32 or 33 with SIM16. See
+[mobile save compatibility](spikes/unity_vision/README.md#career-save-compatibility)
+before changing the reader.
 
-Beat authoring happens via `beats.json` (loaded at runtime by `goat-match`). To add
+The Unity plugin embeds `beats.json` through `goat-match`. To add
 beats: edit `beats.json` following `docs/BEATS-AUTHORING-GUIDE.md`, then run
 `cargo test -p goat-match` to validate the library loads.
 

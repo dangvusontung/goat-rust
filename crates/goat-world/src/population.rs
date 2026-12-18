@@ -1259,10 +1259,32 @@ impl Population {
         name: impl Into<String>,
         world: &WorldGenesis,
     ) -> Option<PlayerView> {
+        self.promote_inner(idx, elapsed_weeks, name, world, false)
+    }
+
+    /// Preserve the seed-derived squad ratings used by 11v11 reports v1–v4.
+    pub fn promote_for_pitch(
+        &self,
+        idx: usize,
+        elapsed_weeks: u32,
+        name: String,
+        world: &WorldGenesis,
+    ) -> Option<PlayerView> {
+        self.promote_inner(idx, elapsed_weeks, name, world, true)
+    }
+
+    fn promote_inner(
+        &self,
+        idx: usize,
+        elapsed_weeks: u32,
+        name: impl Into<String>,
+        world: &WorldGenesis,
+        legacy_pitch: bool,
+    ) -> Option<PlayerView> {
         if self.is_retired(idx, elapsed_weeks) {
             return None;
         }
-        if self.uses_shared_model() {
+        if !legacy_pitch && self.uses_shared_model() {
             let mut view = self.shared_view(idx, elapsed_weeks);
             view.name = name.into();
             return Some(view);
@@ -1275,19 +1297,19 @@ impl Population {
             nationality: world.nation_name(self.nation[idx] as usize).to_string(),
             club: club.name.clone(),
         };
-        // generate_player_biased gives the realistic per-attribute potential + shape +
-        // roles, nudged by the club's tactical identity (Design round 3, Doc C §Slice 5).
-        // The ceiling is OVERRIDDEN with this player's stored `potential_ovr` — the batch
-        // sim has aged him against that headline number since genesis/intake, so promotion
-        // must not re-roll it (previously every promoted player silently got a 99 ceiling,
-        // contradicting his own background curve). We then overwrite current to the
-        // age-appropriate fraction of that potential.
-        let mut view = generate_player_biased_with_ceiling(
-            self.seed[idx],
-            &choices,
-            Some(&club.tactical_identity),
-            Some(self.potential_ovr[idx]),
-        );
+        // Career promotion honours the potential already used by the batch simulation.
+        // Pitch replays use the original fixed ceiling but share the age curve.
+        let identity = Some(&club.tactical_identity);
+        let mut view = if legacy_pitch {
+            goat_core::generation::generate_pitch_player(self.seed[idx], &choices, identity)
+        } else {
+            generate_player_biased_with_ceiling(
+                self.seed[idx],
+                &choices,
+                identity,
+                Some(self.potential_ovr[idx]),
+            )
+        };
         let frac = development_fraction(self.age_years_at(idx, elapsed_weeks));
         for a in 0..NUM_ATTRS {
             view.current[a] = (view.potential[a] * frac).clamp(Fixed::MIN_ATTR, view.potential[a]);

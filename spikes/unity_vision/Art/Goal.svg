@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1536" height="384" viewBox="0 0 480 120">
+  <!-- Extend the angular lettering and four-point star from GoatMark.svg. -->
+  <defs>
+    <path id="letters" fill-rule="evenodd" d="M0 16L16 0H66V20H26L22 24V63H44V50H32V32H66V69L52 83H0Z
+      M72 15L87 0H141V68L126 83H72Z M94 20H119V63H94Z
+      M144 83L158 0H204L216 83H193L191 66H169L166 83Z M172 47H188L185 20H176Z
+      M221 0H244V62H281L279 83H221Z
+      M287 0H316L311 55H291Z M290 62H312V83H290Z"/>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#fff6da"/><stop offset=".48" stop-color="#ffeb9d"/>
+      <stop offset=".49" stop-color="#ffda58"/><stop offset="1" stop-color="#ffb52f"/>
+    </linearGradient>
+    <path id="wing" d="M0 31L69 34V45L0 39Z M24 54H69V64L24 60Z M43 74H69V79Z"/>
+  </defs>
+  <g transform="translate(95 12) skewX(-12)" stroke-linejoin="round">
+    <g fill="#ffd451" stroke="#062d31" stroke-width="4">
+      <use xlink:href="#wing" x="-76"/><use xlink:href="#wing" transform="translate(392) scale(-1 1)"/>
+    </g>
+    <use xlink:href="#letters" y="7" fill="#062d31" stroke="#062d31" stroke-width="13"/>
+    <use xlink:href="#letters" y="6" fill="#f65338" stroke="#f65338" stroke-width="6"/>
+    <use xlink:href="#letters" fill="#062d31" stroke="#062d31" stroke-width="9"/>
+    <use xlink:href="#letters" fill="url(#sun)"/>
+    <path fill="#fff1ca" d="M106 26L109 38L118 41L109 44L106 56L103 44L94 41L103 38Z"/>
+    <path fill="#f65338" stroke="#062d31" stroke-width="3" d="M18 102L301 94L280 104Z"/>
+  </g>
+</svg>

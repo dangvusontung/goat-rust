@@ -1,6 +1,6 @@
 # Become the GOAT — Project Context Document
 
-Current simulation: SIM16, save layout 32, checkpoint format 4. See the [Vietnamese Rust code guide](docs/RUST-CODE-GUIDE.vi.md) for crate responsibilities, implementation entry points and regression tests.
+The current simulation uses SIM16, save layouts 32 and 33, and checkpoint format 4. See the [Vietnamese Rust code guide](docs/RUST-CODE-GUIDE.vi.md) for crate responsibilities, implementation entry points and regression tests.
 
 Previous core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
 NPC transfers run in summer/winter windows, academy entry is July 1, and dated
@@ -47,9 +47,7 @@ about forever.
 
 - **Mobile is the primary target platform.** All web and TUI builds are for testing only.
 - **Headless, deterministic simulation core in Rust**, 100% offline at runtime.
-- **Swappable renderers:** the core never knows what renders it. The first renderer
-  is a plain text TUI (`goat-tui`). A Flutter mobile renderer comes later via an FFI
-  bridge (`goat-bridge`).
+- **Mobile client.** [Unity](spikes/unity_vision/README.md) calls the Rust career and match APIs through `spikes/unity_vision/Career`. Flutter and Flame are temporarily deprecated.
 - Same seed + same inputs = same universe, **bit-for-bit, on every platform**.
 
 ## 2. Repository layout
@@ -72,9 +70,10 @@ crates/
   goat-calendar/        # day-tick time orchestrator, flashpoint arbitration, RNG forking
   goat-training/        # training subsystem and progression models
   goat-traits/          # traits & mastery
-  goat-bridge/          # FFI bridge for Flutter (flutter_rust_bridge =2.9.0, pinned)
+  goat-bridge/          # Shared career API and legacy Flutter bindings
   goat-tui/             # text renderer BINARY — the playable game + dev harnesses
   goat-web/             # WebAssembly testing interface
+spikes/unity_vision/    # Unity client and native Rust adapter
 docs/
   DESIGN_BIBLE.md       # game design intent — never contradict it
   MAIN.md               # merged design docs (bible + match + calendar + training + traits)
@@ -174,7 +173,7 @@ season measurement and realism calibration;
 the web demo and Flutter bridge do not yet imply feature parity with the TUI.
 
 **Explicitly out of scope (parked, do not build unprompted):** goalkeeper career,
-graphical renderers, final tuning numbers, beat-library volume beyond the starter
+final tuning numbers, beat-library volume beyond the starter
 set, deeper relationship web.
 
 ## 8. Definition of done (any task)

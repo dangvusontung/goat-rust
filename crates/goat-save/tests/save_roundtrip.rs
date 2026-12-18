@@ -1980,3 +1980,136 @@ fn replacing_slot_preserves_previous_open_snapshot() {
     assert_eq!(new.pc_epoch_day, 13);
     assert_eq!(goat_save::save::from_bytes(&old).unwrap().pc_epoch_day, 12);
 }
+
+// The Unity branch shared the prefix through career_base_year, then diverged
+// from main. Rebuild its four historical layouts without using the new writer
+// for any weekly fields.
+fn mobile_fixture(version: u32) -> Vec<u8> {
+    let mut state = setup_state();
+    state.pc_development_history = Default::default();
+    state.pc_nationality = "Brazil".into();
+    state.pc_longest_club_tenure = 3;
+    state.pc_current_club_tenure = 3;
+    state.pc_seasons_played = 4;
+    state.season_number = 4;
+    state.season_round = goat_world::fixtures::ROUNDS_PER_SEASON as u32;
+    if version >= 20 {
+        state.pc_clubs_served = 2;
+    }
+    let data = from_world_state(&state, &state.pc_display_view());
+    let mut raw = goat_save::save::to_bytes(&data);
+    let weekly = if version >= 20 { 12 + 24 } else { 0 };
+    raw.truncate(raw.len() - 4 - weekly - V21_BLOCK_LEN);
+    assert!(raw.ends_with(&state.career_base_year.to_le_bytes()));
+    raw[4..8].copy_from_slice(&version.to_le_bytes());
+    if version >= 20 {
+        let tenure = if version == 22 { 0 } else { 2 };
+        for value in [0x5354_4E54, tenure, u32::from(version == 22)] {
+            raw.extend(value.to_le_bytes());
+        }
+    }
+    if version >= 21 {
+        raw.extend(b"NATL");
+        for value in [1u32, 0, 2, 3, 7, 3, 1, 4, 8] {
+            raw.extend(value.to_le_bytes());
+        }
+    }
+    if version == 22 {
+        raw.extend(b"DIVT");
+        raw.push(0);
+        for i in 0..100u32 {
+            raw.extend((i % 10).to_le_bytes());
+        }
+    }
+    raw
+}
+
+#[test]
+fn weekly_mobile_saves_are_imported_only_by_mobile_then_rewritten_with_sim_guard() {
+    use goat_save::save::{from_bytes, load_from_file_mobile, to_bytes, SIM_VERSION};
+
+    let path = std::env::temp_dir().join(format!("goat-mobile-import-{}", std::process::id()));
+    let world = test_world();
+    for version in 19..=22 {
+        let raw = mobile_fixture(version);
+        assert!(from_bytes(&raw).is_err());
+        std::fs::write(&path, &raw).unwrap();
+        let data = load_from_file_mobile(&path).unwrap();
+        let state = to_world_state(&data, &world);
+        assert_eq!(state.pc_nationality, "Brazil");
+        assert_eq!(state.pc_longest_club_tenure, 3);
+        assert_eq!(
+            state.pc_current_club_tenure,
+            [3, 2, 2, 0][version as usize - 19]
+        );
+        assert_eq!(state.pc_moved_this_window, version == 22);
+        assert_eq!(state.national_window.is_some(), version >= 21);
+        if let Some(report) = state.national_window {
+            assert!(report.called_up && report.champion);
+            assert_eq!((report.starts, report.goals), (3, 1));
+            assert_eq!((report.team_matches, report.team_goals), (4, 8));
+            assert_eq!(state.pc_season_world_cups_won, 1);
+            assert_eq!(state.pc_career_world_cups_won, 2);
+            assert_eq!(state.pc_career_continental_championships_won, 3);
+        }
+        assert_eq!(state.pending_played_division.is_some(), version == 22);
+        if let Some(played) = &state.pending_played_division {
+            assert_eq!(played.division, 0);
+            assert_eq!(played.table_raw[99], 9);
+        }
+        let mut canonical = to_bytes(&from_world_state(&state, &state.pc_display_view()));
+        assert!(canonical.ends_with(&SIM_VERSION.to_le_bytes()));
+        let reloaded = to_world_state(&from_bytes(&canonical).unwrap(), &world);
+        assert_eq!(
+            reloaded.pc_current_club_tenure,
+            state.pc_current_club_tenure
+        );
+        assert_eq!(reloaded.pc_moved_this_window, state.pc_moved_this_window);
+        assert_eq!(reloaded.national_window, state.national_window);
+        assert_eq!(
+            reloaded.pc_career_world_cups_won,
+            state.pc_career_world_cups_won
+        );
+        assert_eq!(
+            reloaded.pending_played_division,
+            state.pending_played_division
+        );
+
+        // Mobile must reject incompatible current simulations too.
+        let trailer = canonical.len() - 4;
+        canonical[trailer..].copy_from_slice(&999u32.to_le_bytes());
+        std::fs::write(&path, &canonical).unwrap();
+        assert!(load_from_file_mobile(&path).is_err());
+        std::fs::write(&path, &raw[..raw.len() - 1]).unwrap();
+        assert!(load_from_file_mobile(&path).is_err());
+        let mut trailing = raw;
+        trailing.push(0);
+        std::fs::write(&path, &trailing).unwrap();
+        assert!(load_from_file_mobile(&path).is_err());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn weekly_fields_coexist_with_main_career_history_and_creation_seed() {
+    use goat_save::save::{from_bytes, to_bytes};
+
+    let mut state = setup_with_creation_seed(0);
+    state.pc_current_club_tenure = 1;
+    state.pc_longest_club_tenure = 2;
+    state.pc_clubs_served = 3;
+    state.pc_career_continental_championships_won = 2;
+    state.pc_manager_trust = 79;
+    assert!(!state.pc_development_history.weeks.is_empty());
+    let bytes = to_bytes(&from_world_state(&state, &state.pc_display_view()));
+    assert_eq!(&bytes[4..8], &33u32.to_le_bytes());
+    let restored = to_world_state(&from_bytes(&bytes).unwrap(), &test_world());
+    assert_eq!(restored.pc_creation_seed, Some(0));
+    assert_eq!(
+        restored.pc_development_history,
+        state.pc_development_history
+    );
+    assert_eq!(restored.pc_manager_trust, 79);
+    assert_eq!(restored.pc_current_club_tenure, 1);
+    assert_eq!(restored.pc_career_continental_championships_won, 2);
+}

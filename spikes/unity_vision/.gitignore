@@ -1,0 +1,14 @@
+/Library/
+/Temp/
+/Logs/
+/UserSettings/
+/Build/
+/obj/
+*.csproj
+*.sln
+*.so
+/Career/target/
+/Assets/Plugins/iOS/*.a
+
+/.utmp/
+*.so.meta

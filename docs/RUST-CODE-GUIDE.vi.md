@@ -1,12 +1,12 @@
 # Đọc mã Rust của Become the GOAT
 
-Ứng dụng Flutter gọi các hàm trong `goat-bridge`. Khi người chơi đá một trận, bridge nhận kết quả từ `goat-match`, chuyển kết quả thành các thao tác cập nhật trạng thái (`Intent`), rồi trả dữ liệu về màn hình. Web và TUI là hai giao diện kiểm thử cùng lõi Rust.
+Unity gọi các hàm chung trong `goat-bridge` qua [thư viện Career](../spikes/unity_vision/Career/src/lib.rs). Khi người chơi đá một trận, bridge nhận kết quả từ `goat-match`, chuyển kết quả thành các thao tác cập nhật trạng thái (`Intent`), rồi trả dữ liệu về màn hình. Web và TUI là hai giao diện kiểm thử cùng lõi Rust.
 
 ## Tìm crate theo việc cần làm
 
 | Crate | Khi nào đọc |
 |---|---|
-| [goat-bridge](../crates/goat-bridge/src/api.rs) | Muốn biết Flutter gọi gì khi bắt đầu sự nghiệp, đá trận, chọn hành động hoặc lưu game. |
+| [goat-bridge](../crates/goat-bridge/src/api.rs) | Muốn biết Unity gọi gì khi bắt đầu sự nghiệp, đá trận, chọn hành động hoặc lưu game. |
 | [goat-core](../crates/goat-core/src/state.rs) | Muốn theo dõi trạng thái cầu thủ thay đổi thế nào. Hàm `reduce` nhận trạng thái hiện tại và một `Intent` để tạo trạng thái tiếp theo. |
 | [goat-match](../crates/goat-match/src/sim.rs) | Muốn xem một lựa chọn được giải quyết ra sao, ai ghi bàn và trận kết thúc thế nào. |
 | [goat-world](../crates/goat-world/src/lib.rs) | Làm việc với CLB, giải đấu, đội hình NPC, chuyển nhượng hoặc tái dựng thế giới theo ngày. |
@@ -47,3 +47,9 @@ cargo test -p goat-bridge mobile_round_persists_credited_goals_and_assists
 cargo test -p goat-world rewinding_across_market_close_matches_fresh_replay_after_resume
 bash scripts/test.sh
 ```
+
+## Đọc save từ bản Unity M2a
+
+[Hàm `load_from_file_mobile`](../crates/goat-save/src/save.rs) nhận thêm save tuần v19–22 khi đọc sự nghiệp hoặc bản chụp đội hình. V19 của mobile trùng cấu trúc v19 trước khi có mã SIM. Các phiên bản v20–22 của mobile có dấu riêng ngay sau năm bắt đầu sự nghiệp. Trình đọc thường vẫn kiểm tra phiên bản mô phỏng.
+
+Lần lưu tiếp theo dùng SIM16 và cấu trúc v32. Khi cần giữ thời gian ở CLB, danh hiệu, đợt tập trung đội tuyển hoặc bảng đấu chờ chốt, trò chơi dùng v33. Bản M2a cũ không đọc được save đã ghi lại. [Kiểm thử chuyển đổi](../crates/goat-save/tests/save_roundtrip.rs) và [kiểm thử quốc tịch](../crates/goat-bridge/tests/spec_bridge_parity.rs) theo dõi hai luồng này.

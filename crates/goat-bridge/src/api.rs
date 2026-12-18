@@ -96,7 +96,7 @@ where
 {
     let mut lock = BEAT_LIB.lock().expect("beat_lib lock poisoned");
     if lock.is_none() {
-        *lock = Some(BeatLibrary::load(include_str!("../../../beats.json")).expect("embedded beats"));
+        *lock = Some(BeatLibrary::embedded());
     }
     f(lock.as_ref().unwrap())
 }
@@ -2632,10 +2632,10 @@ pub(crate) fn pitch_lineup(seed: u32, controlled: usize, state: Option<&WorldSta
             let player = candidate
                 .and_then(|n| {
                     let i = squad.swap_remove(n);
-                    pop.promote(
+                    pop.promote_for_pitch(
                         i,
                         weeks,
-                        goat_world::history::name_from_seed(pop.seed[i]),
+                        goat_world::history::pitch_name_from_seed(pop.seed[i]),
                         &world,
                     )
                 })
@@ -2644,10 +2644,10 @@ pub(crate) fn pitch_lineup(seed: u32, controlled: usize, state: Option<&WorldSta
                     // with a deterministic club-trained player for this exhibition.
                     let key =
                         world_seed ^ ((club as u64) << 32) ^ ((weeks as u64) << 8) ^ slot as u64;
-                    goat_core::generation::generate_player_biased(
+                    goat_core::generation::generate_pitch_player(
                         key,
                         &CreationChoices {
-                            name: goat_world::history::name_from_seed(key),
+                            name: goat_world::history::pitch_name_from_seed(key),
                             primary_position: [
                                 PrimaryPosition::CB,
                                 PrimaryPosition::CM,

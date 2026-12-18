@@ -97,6 +97,11 @@ pub fn name_from_seed(seed: u64) -> String {
     make_name(&mut GoatRng::new(whiten(seed)))
 }
 
+/// Reports v1–v4 predate the name generator's seed whitening.
+pub fn pitch_name_from_seed(seed: u64) -> String {
+    make_name(&mut GoatRng::new(seed))
+}
+
 /// Backfill `num_seasons` of consistent past history from `world_seed`. Pure & deterministic.
 pub fn backfill_history(world_seed: u64, num_seasons: u32, world: &WorldGenesis) -> History {
     let start_year = PRESENT_YEAR - num_seasons;

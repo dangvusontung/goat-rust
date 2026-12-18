@@ -112,11 +112,46 @@ pub fn generate_player_biased_with_ceiling(
     tactical_identity: Option<&TacticalIdentity>,
     ceiling_override: Option<u8>,
 ) -> PlayerView {
+    generate_with_rules(
+        seed,
+        choices,
+        tactical_identity,
+        Generation::Career(ceiling_override),
+    )
+}
+
+/// Native 11v11 journals v1–v4 reconstruct teammates and opponents from seed.
+/// Keep their original fixed ceiling and uncapped starting ratings for replay.
+pub fn generate_pitch_player(
+    seed: u64,
+    choices: &CreationChoices,
+    tactical_identity: Option<&TacticalIdentity>,
+) -> PlayerView {
+    generate_with_rules(seed, choices, tactical_identity, Generation::PitchV1To4)
+}
+
+enum Generation {
+    Career(Option<u8>),
+    PitchV1To4,
+}
+
+fn generate_with_rules(
+    seed: u64,
+    choices: &CreationChoices,
+    tactical_identity: Option<&TacticalIdentity>,
+    rules: Generation,
+) -> PlayerView {
     let mut rng = GoatRng::new(seed);
 
     // Step 1 — ceiling (talent band)
-    let rolled_ceiling = rng.next_range_u8(CEILING_MIN, CEILING_MAX);
-    let ceiling = ceiling_override.unwrap_or(rolled_ceiling);
+    let ceiling = match rules {
+        Generation::Career(ceiling_override) => {
+            let rolled_ceiling = rng.next_range_u8(CEILING_MIN, CEILING_MAX);
+            ceiling_override.unwrap_or(rolled_ceiling)
+        }
+        // The old singleton range also consumed a draw before rolling spikiness.
+        Generation::PitchV1To4 => rng.next_range_u8(99, 99),
+    };
 
     // Step 2 — spikiness: 1=even, 2=varied, 3=spiky specialist (C.5)
     let spikiness = rng.next_range_u8(1, 3) as i32;
@@ -140,7 +175,7 @@ pub fn generate_player_biased_with_ceiling(
     // DEBUT_OVR_CAP regardless of talent ceiling.
     let mut current = derive_starting_current(&potential);
     let debut_ovr = ovr(&current, primary_pos);
-    if debut_ovr > DEBUT_OVR_CAP {
+    if matches!(rules, Generation::Career(_)) && debut_ovr > DEBUT_OVR_CAP {
         let scale = DEBUT_OVR_CAP / debut_ovr;
         for a in current.iter_mut() {
             *a = (*a * scale).clamp_attr();

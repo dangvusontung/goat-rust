@@ -204,6 +204,11 @@ struct FlowLens<'a> {
 }
 
 impl BeatLibrary {
+    /// Parse the bundled definitions from the same source in desktop and mobile builds.
+    pub fn embedded() -> Self {
+        Self::load(include_str!("../../../beats.json")).expect("embedded beats")
+    }
+
     pub fn load(json: &str) -> Result<Self, serde_json::Error> {
         Ok(Self {
             raw: RawBeatLibrary::from_json(json)?,

@@ -562,7 +562,7 @@ fn completed_season_can_collect_the_bonus_once() {
 #[test]
 fn save_load_roundtrip_preserves_snapshot() {
     let _g = serial();
-    let (snap_at_save, _) = script_rounds(SEED, 5);
+    let (mut snap_at_save, _) = script_rounds(SEED, 5);
 
     let path = std::env::temp_dir()
         .join(format!("goat_bridge_spec_{}.save", std::process::id()))
@@ -578,7 +578,34 @@ fn save_load_roundtrip_preserves_snapshot() {
     let _ = std::fs::remove_file(&path);
 
     assert!(api::play_round_once(snap_at_save.round_ticket).is_none());
+    // The save keeps epoch_day, not the last tick's temporary window notices.
+    // Reload must not show the international break announcement again.
+    assert!(loaded.last_flashpoints.is_empty());
+    snap_at_save.last_flashpoints.clear();
     assert_same_snapshot(loaded, snap_at_save);
+}
+
+#[test]
+fn chosen_nationality_survives_a_mobile_save_and_reload() {
+    let _g = serial();
+    let chosen = api::new_game_with_nationality(
+        NAME.into(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO, None, Some("Vietnam".into()),
+    );
+    assert_eq!(chosen.nationality, "Vietnam");
+    let path = std::env::temp_dir()
+        .join(format!("goat_bridge_nation_{}.save", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
+    assert!(api::save_game(path.clone()));
+    let fallback = api::new_game_with_nationality(
+        NAME.into(), POS_FWD, CLUB_ID, SEED, LIFESTYLE_PRO, None, Some("Unknown".into()),
+    );
+    let world = WorldGenesis::generate(SEED);
+    assert_eq!(fallback.nationality, world.nation_name(world.clubs[CLUB_ID as usize].nation));
+    let loaded = api::load_game(path.clone()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_same_snapshot(loaded, chosen);
+    assert_eq!(api::get_national_team().unwrap().nationality, "Vietnam");
 }
 
 // ── 6. Interactive match flow ────────────────────────────────────────────────

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 300 100">
+<!-- The angular GOAT mark from flutter-goat/app/lib/screens/main_menu.dart -->
+<g transform="translate(21 3) skewX(-11.86)">
+<path fill="#fff1ca" fill-rule="evenodd" d="M0 16L16 0H66V20H26L22 24V63H44V50H32V32H66V69L52 83H0Z M72 15L87 0H141V68L126 83H72Z M93 20H120V63H93Z M144 83L158 0H204L216 83H193L191 66H169L166 83Z M172 47H188L185 20H176Z M210 0H275V21H254V83H231V21H213Z"/>
+<path fill="#ff5837" d="M107 27L110 38L119 41L110 44L106 56L103 44L94 41L103 38Z M0 96L254 86L246 94Z"/>
+</g></svg>

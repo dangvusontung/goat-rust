@@ -879,7 +879,8 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     state.pc_routine = Routine {
         focus_attrs,
         intensity,
-    }.unique_focus();
+    }
+    .unique_focus();
     state.pc_club = club.name.clone();
     state.pc_nationality = nationality;
     state.pc_position = data.pc_position;
@@ -1027,11 +1028,17 @@ pub fn to_world_state(data: &SaveData, world: &goat_world::world::WorldGenesis) 
     }
     // Rebuild the merged staff bundle (club base was set from the save's club).
     state.pc_club_staff_mods = goat_world::staff::club_staff_mods(club.strength);
-    state.pc_staff_mods = state
-        .pc_club_staff_mods
-        .best_of(goat_core::staff::personal_staff_mods(
-            &state.pc_personal_staff,
-        ));
+    // InitWorld uses the club's exact modifiers until a personal hire.
+    // Combining an empty staff with a weaker club would buff it on reload.
+    state.pc_staff_mods = if state.pc_personal_staff.iter().any(|s| s.quality > 0) {
+        state
+            .pc_club_staff_mods
+            .best_of(goat_core::staff::personal_staff_mods(
+                &state.pc_personal_staff,
+            ))
+    } else {
+        state.pc_club_staff_mods
+    };
 
     state
 }
@@ -1306,7 +1313,10 @@ pub fn to_bytes(d: &SaveData) -> Vec<u8> {
             push_u32(&mut v, count);
         }
         if let Some(r) = d.national_window {
-            push_u32(&mut v, 1 | (u32::from(r.called_up) << 1) | (u32::from(r.champion) << 2));
+            push_u32(
+                &mut v,
+                1 | (u32::from(r.called_up) << 1) | (u32::from(r.champion) << 2),
+            );
             for n in [r.starts, r.goals, r.team_matches, r.team_goals] {
                 push_u32(&mut v, n);
             }
@@ -1335,7 +1345,9 @@ pub fn from_bytes(b: &[u8]) -> Result<SaveData, SaveError> {
 }
 
 /// Import the Unity weekly branch (v19–22), whose unversioned simulation
-/// shares the v19 prefix with main. Keep ordinary desktop loads guarded.
+/// shares the v19 prefix with main. The exact, trailerless v19 payload
+/// cannot identify its source, so only the mobile bridge opts into it.
+/// Files rewritten by the merged client carry main's simulation trailer.
 pub fn load_from_file_mobile(path: impl AsRef<Path>) -> Result<SaveData, SaveError> {
     guarded_bytes(&std::fs::read(path)?, true)
 }
@@ -1588,10 +1600,18 @@ fn parse(
     };
     // Weekly v19 has no trailer. Weekly v20–22 put STINT immediately
     // after the base year, where main stores SIM or its 0/1 academy flag.
-    let mobile = allow_mobile
-        && ((ver == 19 && cur == b.len())
-            || ((20..=22).contains(&ver)
-                && b.get(cur..cur + 4) == Some(&STINT_TAG.to_le_bytes())));
+    let weekly_tag =
+        (20..=22).contains(&ver) && b.get(cur..cur + 4) == Some(&STINT_TAG.to_le_bytes());
+    if weekly_tag && !allow_mobile {
+        return Err(SaveError::Corrupt("weekly save requires mobile import"));
+    }
+    let mobile = allow_mobile && ((ver == 19 && cur == b.len()) || weekly_tag);
+    if mobile
+        && (pc_club_idx as usize >= goat_world::world::NUM_CLUBS
+            || pc_div_idx as usize >= goat_world::world::NUM_DIVISIONS)
+    {
+        return Err(SaveError::Corrupt("invalid mobile club or division"));
+    }
     let (
         pc_in_academy,
         pc_academy_matches,
@@ -1949,7 +1969,7 @@ fn parse(
         };
     // Earlier multi-club saves lack the chain of moves. Preserve the previous
     // record and begin counting the current stint from the next settlement.
-    let (pc_current_club_tenure, pc_moved_this_window) = if mobile && ver >= 20 || ver >= 33 {
+    let (pc_current_club_tenure, pc_moved_this_window) = if weekly_tag || ver >= 33 {
         if read_u32(b, &mut cur)? != STINT_TAG {
             return Err(SaveError::Corrupt("missing club stint"));
         }
@@ -1967,7 +1987,7 @@ fn parse(
 
     let mut honours = [0; 4];
     let mut national_window = None;
-    if mobile && ver >= 21 || ver >= 33 {
+    if (mobile && ver >= 21) || ver >= 33 {
         if read_u32(b, &mut cur)? != HONOURS_TAG {
             return Err(SaveError::Corrupt("missing national honours"));
         }
@@ -2039,7 +2059,7 @@ fn parse(
         None
     } else if ver >= 20 {
         let version = read_u32(b, &mut cur).unwrap_or(0);
-        if ver >= 33 && cur != b.len() {
+        if (allow_mobile || ver >= 33) && cur != b.len() {
             return Err(SaveError::Corrupt("trailing save data"));
         }
         Some(version)

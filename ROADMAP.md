@@ -1,6 +1,8 @@
 # ROADMAP — Become the GOAT
 
-Latest core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
+**Mobile update · 2026-12-19.** [Unity M2a](spikes/unity_vision/README.md) supports tap-to-run and pressing in a friendly. The [two playable moments](docs/UNITY-MOMENTS-ADR.vi.md) remain separate. Flutter and Flame are temporarily deprecated.
+
+Previous core update: [SIM15 dated roster and market](docs/DATED-MARKET.md) —
 NPC transfers run in summer/winter windows, academy entry is July 1, and dated
 registration/contracts survive replay and save/load. PC acceptance validates the
 live club/league and refreshes ranked deep scope. Layout 31 / checkpoint format 4.
@@ -43,9 +45,8 @@ Calendar progression is live; weekly training remains canonical in `goat-core`.
 
 The whole game, built in 10 phases. Each phase has a **playable gate** — something you
 can do in `goat-tui` when it lands. `goat-tui` (and, added later, `goat-web`) exist as
-dev/testing harnesses for exercising and manually verifying the core; the actual shipping
-renderer is the Flutter mobile app built against `goat-bridge` (see CLAUDE.md's Project
-overview, and `docs/CLIENT-IMPL.md` / `docs/FLUTTER-APP-GUIDE.md`). Claude Code works one
+test harnesses for the Rust core. Unity calls the shared API through
+`spikes/unity_vision/Career`. Claude Code works one
 phase per task file (`tasks/TASK-NN-*.md`), in order, with review pauses inside each.
 
 Principles baked into the ordering:
@@ -136,8 +137,7 @@ Goalkeeper career, final tuning numbers (placeholders throughout, centralized in
 modules), beat-library volume beyond the starter set, deeper relationship web. All parked
 per bible §11.
 
-**No longer out of scope, superseding the above:** the Flutter renderer and `goat-bridge`
-FFI were originally parked for this roadmap but are now actively under construction — see
+**Historical Flutter milestone.** For the legacy Flutter renderer and `goat-bridge` FFI, see
 `docs/CLIENT-IMPL.md` (bridge API reference) and `docs/FLUTTER-APP-GUIDE.md` (screen-by-
 screen build guide, which tracks how far `goat-bridge` lags the core via
 `tasks/TASK-BRIDGE-refresh.md`). `goat-web` (a WASM browser dev harness, `crates/goat-web`
